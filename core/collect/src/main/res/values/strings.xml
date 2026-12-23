@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_label">简知·窗口校正</string>
+    <string name="accessibility_description">只读取当前窗口所属的应用包名与页面类名，用于校正使用时长归属；不读取页面文字、不读取输入内容、不联网上传。</string>
+    <string name="notification_listener_label">简知·后台音频</string>
+</resources>
