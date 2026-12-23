@@ -67,8 +67,10 @@ class CollectorService : Service() {
         startForeground(NOTIFICATION_ID, buildNotification())
         running = true
         if (startedFlag.compareAndSet(false, true)) {
-            initState()
-            loopJob = scope.launch { runLoop() }
+            loopJob = scope.launch {
+                initState()
+                runLoop()
+            }
         }
         return START_STICKY
     }
@@ -77,9 +79,10 @@ class CollectorService : Service() {
         synchronized(lock) {
             val now = System.currentTimeMillis()
             if (prefs.freshStart) {
-                // dry-run 回放最近 24h 事件，恢复「亮屏解锁 / 当前前台应用」状态（不写库）
+                // dry-run 回放系统最近 24h 事件，恢复「亮屏解锁 / 当前前台应用」状态（不写库）。
+                // 读系统事件而不是自己的库：首次启动时本地库为空，只有系统里才有刚过去的状态。
                 val temp = TimelineMachine()
-                val events = repo.eventsAfter(now - REBUILD_WINDOW_MS)
+                val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
                 for (e in events) temp.onEvent(e)
                 machine = temp
                 audio = AudioMachine()

@@ -125,6 +125,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun acknowledgeOnboarding() {
         prefs.onboardingSeen = true
         refresh()
+        maybeAutoStart()
     }
 
     fun toggleCollection() {

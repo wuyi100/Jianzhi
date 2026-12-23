@@ -15,3 +15,5 @@ local.properties
 *.keystore
 *.jks
 .kotlin/
+# 本地测试截图/导出样本，不入库
+test-artifacts/
