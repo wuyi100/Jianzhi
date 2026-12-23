@@ -147,7 +147,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         prefs.retentionDays = days
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                repo.cleanupRaw(System.currentTimeMillis(), days)
+            repo.cleanup(System.currentTimeMillis(), days)
                 prefs.lastCleanupAt = System.currentTimeMillis()
             }
             refresh()

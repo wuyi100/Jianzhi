@@ -10,17 +10,20 @@ import com.wuyi.jianzhi.core.engine.Aggregation
 import com.wuyi.jianzhi.core.engine.DaySummary
 import com.wuyi.jianzhi.core.engine.EventType
 import com.wuyi.jianzhi.core.engine.RawEvent
+import com.wuyi.jianzhi.core.engine.Retention
 import com.wuyi.jianzhi.core.engine.Session
 import com.wuyi.jianzhi.core.engine.SessionKind
 import com.wuyi.jianzhi.core.engine.TimeFormat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 
-class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 1) {
+class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -55,18 +58,26 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
             )
             """.trimIndent()
         )
+        db.execSQL(CREATE_SESSION_AGG)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS raw_events")
-        db.execSQL("DROP TABLE IF EXISTS sessions")
-        db.execSQL("DROP TABLE IF EXISTS system_numbers")
-        onCreate(db)
+        if (oldVersion < 2) db.execSQL(CREATE_SESSION_AGG)
+    }
+
+    companion object {
+        const val CREATE_SESSION_AGG =
+            "CREATE TABLE IF NOT EXISTS session_agg(" +
+                "hour_start INTEGER NOT NULL, " +
+                "kind TEXT NOT NULL, " +
+                "pkg TEXT NOT NULL DEFAULT '', " +
+                "ms INTEGER NOT NULL, " +
+                "PRIMARY KEY(hour_start, kind, pkg))"
     }
 }
 
 /**
- * 本地仓储：原始事件（默认保留 30 天）、已闭合区间（长期保留）、系统数字。
+ * 本地仓储：原始事件与区间明细按保留天数清理；超期区间先按时段聚合成 session_agg 再删明细；系统数字。
  * 所有方法线程安全。
  */
 class JianzhiRepository(context: Context) {
@@ -153,8 +164,26 @@ class JianzhiRepository(context: Context) {
         val zone = java.time.ZoneId.systemDefault()
         val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
         val end = start + 86_400_000L
-        val closed = sessionsBetween(start, end)
+        val closed = sessionsBetween(start, end) + aggregatedBetween(start, end)
         return Aggregation.summarize(closed + open, start, end, excluded)
+    }
+
+    /** 已聚合的旧时段（session_agg）还原成区间，与明细合并后再汇总。 */
+    private fun aggregatedBetween(start: Long, end: Long): List<Session> = synchronized(lock) {
+        val out = ArrayList<Session>()
+        helper.readableDatabase.rawQuery(
+            "SELECT hour_start, kind, pkg, ms FROM session_agg WHERE hour_start >= ? AND hour_start < ?",
+            arrayOf(start.toString(), end.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val kind = runCatching { SessionKind.valueOf(c.getString(1)) }.getOrNull() ?: continue
+                val ms = c.getLong(3)
+                if (ms <= 0) continue
+                val hs = c.getLong(0)
+                out += Session(kind, c.getString(2).ifBlank { null }, hs, hs + minOf(ms, 3_600_000L))
+            }
+        }
+        out
     }
 
     fun systemMinutes(day: LocalDate): Long? = synchronized(lock) {
@@ -179,11 +208,61 @@ class JianzhiRepository(context: Context) {
 
     // ---------- 保留与清理 ----------
 
-    /** 只清理原始事件；已闭合区间长期保留（聚合数据）。retentionDays<=0 表示永久。 */
-    fun cleanupRaw(now: Long, retentionDays: Int): Int = synchronized(lock) {
+    /**
+     * 按保留天数清理：
+     * - raw_events：早于截止时间的原始事件直接删除；
+     * - sessions：早于截止时间的区间明细按「本地小时 + 类型 + 包名」聚合进 session_agg 后删除，
+     *   跨越截止时间的区间只聚合旧部分并把 start 截到截止时间，保证不重复计算；
+     * - system_numbers 为聚合结果，长期保留。
+     * retentionDays<=0 表示永久保留。
+     */
+    fun cleanup(now: Long, retentionDays: Int): Int = synchronized(lock) {
         if (retentionDays <= 0) return 0
+        val zone = ZoneId.systemDefault()
         val cutoff = now - retentionDays * 86_400_000L
-        helper.writableDatabase.delete("raw_events", "ts < ?", arrayOf(cutoff.toString()))
+        val db = helper.writableDatabase
+        var deletedEvents = 0
+        db.beginTransaction()
+        try {
+            // 1) 把旧区间的旧部分按小时聚合
+            val oldSessions = ArrayList<Session>()
+            db.rawQuery(
+                "SELECT kind, pkg, start, end FROM sessions WHERE start < ?",
+                arrayOf(cutoff.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val kind = runCatching { SessionKind.valueOf(c.getString(0)) }.getOrNull() ?: continue
+                    oldSessions += Session(kind, c.getString(1).ifBlank { null }, c.getLong(2), c.getLong(3))
+                }
+            }
+            val split = Retention.split(oldSessions, cutoff, zone)
+            for (a in split.aggregated) {
+                val pkg = a.pkg ?: ""
+                val existing = db.rawQuery(
+                    "SELECT ms FROM session_agg WHERE hour_start = ? AND kind = ? AND pkg = ?",
+                    arrayOf(a.hourStart.toString(), a.kind.name, pkg)
+                ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+                val cv = ContentValues().apply {
+                    put("hour_start", a.hourStart)
+                    put("kind", a.kind.name)
+                    put("pkg", pkg)
+                    put("ms", existing + a.ms)
+                }
+                db.insertWithOnConflict("session_agg", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            // 2) 删除完全早于截止的区间；跨越截止的区间截掉旧部分
+            db.delete("sessions", "end <= ?", arrayOf(cutoff.toString()))
+            db.execSQL(
+                "UPDATE sessions SET start = ? WHERE start < ? AND end > ?",
+                arrayOf(cutoff, cutoff, cutoff)
+            )
+            // 3) 删除超期原始事件
+            deletedEvents = db.delete("raw_events", "ts < ?", arrayOf(cutoff.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        deletedEvents
     }
 
     fun clearAll() = synchronized(lock) {
@@ -192,6 +271,7 @@ class JianzhiRepository(context: Context) {
         try {
             db.delete("raw_events", null, null)
             db.delete("sessions", null, null)
+            db.delete("session_agg", null, null)
             db.delete("system_numbers", null, null)
             db.setTransactionSuccessful()
         } finally {
@@ -211,7 +291,7 @@ class JianzhiRepository(context: Context) {
             val apps = s.apps.joinToString(";") { "${it.pkg}:${it.ms / 60000L}" }
             sb.appendLine(
                 listOf(
-                    LocalDate.ofEpochDay((s.dayStart / 86_400_000L)).toString(),
+                    localDateOfDayStart(s.dayStart).toString(),
                     s.screenMs / 60000L,
                     s.foregroundMs / 60000L,
                     s.backgroundAudioMs / 60000L,
@@ -231,7 +311,7 @@ class JianzhiRepository(context: Context) {
         val arr = JSONArray()
         for (s in summaries) {
             val o = JSONObject()
-            o.put("date", LocalDate.ofEpochDay((s.dayStart / 86_400_000L)).toString())
+            o.put("date", localDateOfDayStart(s.dayStart).toString())
             o.put("screenMs", s.screenMs)
             o.put("foregroundMs", s.foregroundMs)
             o.put("backgroundAudioMs", s.backgroundAudioMs)
@@ -278,4 +358,8 @@ class JianzhiRepository(context: Context) {
 
     /** 供界面显示导出说明用。 */
     fun formatDuration(ms: Long): String = TimeFormat.duration(ms)
+
+    /** dayStart 是本地零点时间戳；必须按系统时区还原日期，不能直接 / 86400000（会在东八区差一天）。 */
+    private fun localDateOfDayStart(dayStart: Long): LocalDate =
+        Instant.ofEpochMilli(dayStart).atZone(ZoneId.systemDefault()).toLocalDate()
 }

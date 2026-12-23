@@ -133,7 +133,7 @@ class CollectorService : Service() {
             persistState()
 
             if (now - prefs.lastCleanupAt > CLEANUP_INTERVAL_MS) {
-                repo.cleanupRaw(now, prefs.retentionDays)
+        repo.cleanup(now, prefs.retentionDays)
                 prefs.lastCleanupAt = now
             }
         }

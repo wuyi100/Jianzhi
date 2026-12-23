@@ -4,7 +4,7 @@
 > 用简洁版看清时间去向，也让系统自带的数字和本应用实测互为对照。
 
 - 版本：v0.1.0（开发中）
-- 目标平台：Android 8.0+（minSdk 26，targetSdk 35），优先适配小米 HyperOS
+- 目标平台：Android 10+（minSdk 29，targetSdk 35），优先适配小米 HyperOS
 - 仓库：https://github.com/wuyi100/Jianzhi
 - 反馈：GitHub Issues
 - 许可证：[非商业源码许可 v1.0](./LICENSE)（可改须注明修改处，禁止未授权商用）
@@ -32,10 +32,10 @@
 - `UsageStatsManager` 事件 → 时间线引擎（状态机，纯 Kotlin、可单测）：屏幕开关、锁屏、前台应用、后台音频
 - `NotificationListenerService` 读取媒体会话播放状态（只在本地使用包名）
 - 可选的无障碍服务：只用于判断页面/应用类别，不落库页面文本
-- 采集服务每 6 小时按保留天数清理原始事件（`repo.cleanupRaw`）
+- 采集服务每 6 小时按保留天数清理：原始事件与 interval 明细到期删除；超期区间先按「本地小时 + 类型 + 包名」聚合进 `session_agg` 再删明细，旧日期仍可汇总与导出（`repo.cleanup`）
 
 ## 隐私
-- 所有数据只保存在本机（Room 数据库 + DataStore），不联网上传
+- 所有数据只保存在本机（SQLiteOpenHelper 数据库 + SharedPreferences），不联网上传
 - 不使用统计 SDK、广告 SDK；仅「关于」页点击检查更新时才请求 GitHub Releases API
 - 页面文本只在本地用于判定标签，不落库原文；截图 OCR 在本机完成
 
@@ -45,7 +45,7 @@
 app/                    界面层：Compose + NavigationBar（今天 / 设置 / 关于）
 core/
   engine/               纯 Kotlin 时间线引擎（JVM 单测）：TimelineMachine、AudioMachine、Aggregation、Comparison
-  data/                 Room 数据库（session / raw_event）、AppPrefs（DataStore）、JianzhiRepository
+  data/                 SQLite 数据库（sessions / raw_events / session_agg / system_numbers）、AppPrefs（SharedPreferences）、JianzhiRepository
   collect/              CollectorService、UsageCollector、MediaCollector、
                         JianzhiNotificationListener、JianzhiAccessibilityService、BootReceiver、PermissionUtils
 ```

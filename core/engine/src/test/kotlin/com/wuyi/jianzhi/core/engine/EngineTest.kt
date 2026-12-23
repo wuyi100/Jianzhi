@@ -110,4 +110,55 @@ class EngineTest {
         val a = AudioState("com.b", 300)
         assertEquals(a, AudioState.decode(a.encode()))
     }
+
+    private val retentionZone: java.time.ZoneId = java.time.ZoneId.of("Asia/Shanghai")
+    private fun localMs(y: Int, mo: Int, d: Int, h: Int, mi: Int = 0): Long =
+        java.time.ZonedDateTime.of(y, mo, d, h, mi, 0, 0, retentionZone).toInstant().toEpochMilli()
+
+    @Test
+    fun `retention splits a session crossing the cutoff`() {
+        val start = localMs(2026, 1, 1, 0, 10)
+        val end = localMs(2026, 1, 1, 2, 0)
+        val cutoff = localMs(2026, 1, 1, 1, 30)
+        val split = Retention.split(
+            listOf(Session(SessionKind.FOREGROUND, "com.a", start, end)), cutoff, retentionZone,
+        )
+        // 00:10–01:00 = 50m，01:00–01:30 = 30m；剩余 01:30–02:00 留在明细
+        assertEquals(2, split.aggregated.size)
+        assertEquals(localMs(2026, 1, 1, 0), split.aggregated[0].hourStart)
+        assertEquals(3_000_000L, split.aggregated[0].ms)
+        assertEquals(localMs(2026, 1, 1, 1), split.aggregated[1].hourStart)
+        assertEquals(1_800_000L, split.aggregated[1].ms)
+        assertEquals(1, split.kept.size)
+        assertEquals(cutoff, split.kept[0].start)
+        assertEquals(end, split.kept[0].end)
+        assertEquals(cutoff - start, split.aggregated.sumOf { it.ms })
+    }
+
+    @Test
+    fun `retention aggregates old sessions by hour and keeps recent ones`() {
+        val cutoff = localMs(2026, 1, 2, 0, 15)
+        val old1 = Session(SessionKind.FOREGROUND, "com.b", localMs(2026, 1, 1, 23, 40), localMs(2026, 1, 2, 0, 20))
+        val old2 = Session(SessionKind.AUDIO_BACKGROUND, "com.c", localMs(2026, 1, 1, 23, 50), localMs(2026, 1, 2, 0, 10))
+        val recent = Session(SessionKind.FOREGROUND, "com.d", localMs(2026, 1, 2, 0, 16), localMs(2026, 1, 2, 0, 30))
+        val split = Retention.split(listOf(old1, old2, recent), cutoff, retentionZone)
+        // old1 跨越 cutoff（00:20 > 00:15），保留明细只留 00:15–00:20 这段尾巴
+        assertEquals(
+            listOf(
+                Session(SessionKind.FOREGROUND, "com.b", cutoff, old1.end),
+                recent,
+            ),
+            split.kept,
+        )
+        // old1：23:40–00:00=20m（往小时 23），00:00–00:15=15m（往小时 0）
+        // old2：23:50–00:00=10m，00:00–00:10=10m；完全早于 cutoff，不进 kept
+        val map = split.aggregated.associateBy { it.hourStart to it.kind }
+        assertEquals(1_200_000L, map[localMs(2026, 1, 1, 23) to SessionKind.FOREGROUND]?.ms)
+        assertEquals(900_000L, map[localMs(2026, 1, 2, 0) to SessionKind.FOREGROUND]?.ms)
+        assertEquals(600_000L, map[localMs(2026, 1, 1, 23) to SessionKind.AUDIO_BACKGROUND]?.ms)
+        assertEquals(600_000L, map[localMs(2026, 1, 2, 0) to SessionKind.AUDIO_BACKGROUND]?.ms)
+        // 不丢不多：聚合总量 + 保留明细 = 旧区间截止前总量 + 保留区间
+        val total = (old1.end - old1.start) + (old2.end - old2.start) + (recent.end - recent.start)
+        assertEquals(total, split.aggregated.sumOf { it.ms } + split.kept.sumOf { it.end - it.start })
+    }
 }
