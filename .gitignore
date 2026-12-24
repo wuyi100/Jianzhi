@@ -17,3 +17,6 @@ local.properties
 .kotlin/
 # 本地测试截图/导出样本，不入库
 test-artifacts/
+
+# AgentTeams 本地协作状态
+.agent-teams/
