@@ -209,17 +209,16 @@ class JianzhiRepository(context: Context) {
     // ---------- 保留与清理 ----------
 
     /**
-     * 按保留天数清理：
+     * 按保留天数清理（方案 §4：明细最长 30 天硬上限）：
+     * - 传入 <=0（旧版"永久"）或 >30（旧版 90/365）时，一律按 30 天执行；
      * - raw_events：早于截止时间的原始事件直接删除；
      * - sessions：早于截止时间的区间明细按「本地小时 + 类型 + 包名」聚合进 session_agg 后删除，
      *   跨越截止时间的区间只聚合旧部分并把 start 截到截止时间，保证不重复计算；
-     * - system_numbers 为聚合结果，长期保留。
-     * retentionDays<=0 表示永久保留。
+     * - session_agg 聚合结果与 system_numbers 长期保留，不随明细删除。
      */
     fun cleanup(now: Long, retentionDays: Int): Int = synchronized(lock) {
-        if (retentionDays <= 0) return 0
         val zone = ZoneId.systemDefault()
-        val cutoff = now - retentionDays * 86_400_000L
+        val cutoff = Retention.cutoff(now, retentionDays)
         val db = helper.writableDatabase
         var deletedEvents = 0
         db.beginTransaction()

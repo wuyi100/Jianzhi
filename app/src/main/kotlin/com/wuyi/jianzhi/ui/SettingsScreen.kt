@@ -43,6 +43,7 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
     val context = LocalContext.current
     var newPkg by rememberSaveable { mutableStateOf("") }
     var showClear by rememberSaveable { mutableStateOf(false) }
+    var showPicker by rememberSaveable { mutableStateOf(false) }
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.refresh()
     }
@@ -80,9 +81,17 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                     context.startActivity(PermissionUtils.appDetailsIntent(context))
                 }
             }
-            PermissionRow("电池优化", "建议设为不限制，避免被杀", state.permissions.batteryUnrestricted) {
-                context.startActivity(PermissionUtils.batterySettingsIntent())
-            }
+            // 方案 §7：isIgnoringBatteryOptimizations=true 时显示「不受限制 / 已关闭电池优化」，
+            // 语义不再读反；false 时提示去开启。
+            PermissionRow(
+                title = "电池优化",
+                desc = if (state.permissions.batteryUnrestricted) "已关闭电池优化，后台记录不受限制"
+                else "建议设为「不限制」，避免后台被杀",
+                granted = state.permissions.batteryUnrestricted,
+                action = { context.startActivity(PermissionUtils.batterySettingsIntent()) },
+                grantedText = "不受限制",
+                actionText = "去开启",
+            )
         }
 
         JianzhiCard {
@@ -106,14 +115,18 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
             Spacer(Modifier.height(4.dp))
             Text("原始事件保留", style = MaterialTheme.typography.titleSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(30 to "30 天", 90 to "90 天", 365 to "365 天", 0 to "永久").forEach { (days, label) ->
-                    FilterChip(
-                        selected = state.retentionDays == days,
-                        onClick = { vm.setRetention(days) },
-                        label = { Text(label) },
-                    )
-                }
+                // 方案 §4：不再显示 90/365/永久，只保留 30 天。
+                FilterChip(
+                    selected = true,
+                    onClick = { vm.setRetention(30) },
+                    label = { Text("30 天") },
+                )
             }
+            Text(
+                "考虑到隐私风险，目前最长仅支持 30 天",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.height(8.dp))
             Text("导出（近 7 天，保存到 下载/简知）", style = MaterialTheme.typography.titleSmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -137,8 +150,20 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
             SectionTitle("排除名单")
             Spacer(Modifier.height(4.dp))
             Text(
-                "内置排除系统组件/桌面/推送保活通道 ${DefaultExclusions.PACKAGES.size} 个；可追加包名。",
+                "内置排除系统组件/桌面/推送保活通道 ${DefaultExclusions.PACKAGES.size} 个；点「从应用列表选择」按图标开关排除项，内置项也可取消。",
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { showPicker = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("从应用列表选择")
+            }
+            Spacer(Modifier.height(4.dp))
+            val builtinActive = (DefaultExclusions.PACKAGES - state.cancelledBuiltins).size
+            val customPkgs = state.extraExclusions.filter { it !in DefaultExclusions.PACKAGES }.sorted()
+            Text(
+                "当前生效 ${state.excludedPackages.size} 个：内置 $builtinActive/${DefaultExclusions.PACKAGES.size} · 自定义 ${customPkgs.size}",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
@@ -146,7 +171,7 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                 OutlinedTextField(
                     value = newPkg,
                     onValueChange = { newPkg = it },
-                    label = { Text("追加包名，如 com.example.app") },
+                    label = { Text("高级：手动追加包名，如 com.example.app") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -158,13 +183,31 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                     }
                 }) { Text("添加") }
             }
-            state.extraExclusions.sorted().forEach { pkg ->
+            if (state.cancelledBuiltins.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "已取消的内置排除 ${state.cancelledBuiltins.size} 个",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                state.cancelledBuiltins.sorted().forEach { pkg ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "$pkg · 内置",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = { vm.addExclusion(pkg) }) { Text("恢复") }
+                    }
+                }
+            }
+            customPkgs.forEach { pkg ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(pkg, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { vm.removeExclusion(pkg) }) { Text("移除") }
                 }
             }
-            if (state.extraExclusions.isEmpty()) {
+            if (customPkgs.isEmpty()) {
                 Text("暂无追加", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -185,5 +228,9 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                 TextButton(onClick = { showClear = false }) { Text("取消") }
             },
         )
+    }
+
+    if (showPicker) {
+        ExclusionPicker(state = state, vm = vm, onDismiss = { showPicker = false })
     }
 }

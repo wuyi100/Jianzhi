@@ -154,7 +154,14 @@ fun AppUsageRow(pkg: String, ms: Long, maxMs: Long, kindLabel: String? = null) {
 }
 
 @Composable
-fun PermissionRow(title: String, desc: String, granted: Boolean, action: () -> Unit) {
+fun PermissionRow(
+    title: String,
+    desc: String,
+    granted: Boolean,
+    grantedText: String = "已开启",
+    actionText: String = "去开启",
+    action: () -> Unit,
+) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -171,9 +178,9 @@ fun PermissionRow(title: String, desc: String, granted: Boolean, action: () -> U
             Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (!granted) {
-            TextButton(onClick = action) { Text("去开启") }
+            TextButton(onClick = action) { Text(actionText) }
         } else {
-            Text("已开启", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(grantedText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
     }
 }

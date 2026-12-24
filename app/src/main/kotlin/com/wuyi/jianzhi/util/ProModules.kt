@@ -1,0 +1,374 @@
+package com.wuyi.jianzhi.util
+
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.floor
+
+/** 专业版三层模块类型（方案 §3.2 / 手册 §2）。 */
+enum class ModuleType(val key: String, val label: String) {
+    SOURCE("source", "数据源层"),
+    PROCESSOR("processor", "处理层"),
+    VIEW("view", "展示层"),
+    ;
+
+    companion object {
+        fun fromKey(key: String): ModuleType? = entries.firstOrNull { it.key == key }
+    }
+}
+
+/** 模块 manifest（方案 §3.3 / 手册 §2）。v0.2 只管理内置模块，不加载外部代码。 */
+data class ModuleManifest(
+    val id: String,
+    val name: String,
+    val version: String,
+    val type: ModuleType,
+    val requiredPermissions: List<String>,
+    val inputs: List<String>,
+    val outputs: List<String>,
+    val configSchema: String,
+    val limitations: List<String>,
+    val origin: String = BuiltinModules.ORIGIN,
+)
+
+/** v0.2 首批内置模块清单。字段与 scheme §3.3 的 manifest 约定一致。 */
+object BuiltinModules {
+    const val ORIGIN = "builtin"
+    private const val VERSION = "1.0.0"
+    private const val CONFIG_SCHEMA = "enable: boolean；order: number（v0.2 仅保存开关与排序）"
+    private const val NO_PERMISSION = "无（内部模块）"
+
+    val ALL: List<ModuleManifest> = listOf(
+        // ---- source ----
+        ModuleManifest(
+            id = "source.usage_stats",
+            name = "系统 UsageStats",
+            version = VERSION,
+            type = ModuleType.SOURCE,
+            requiredPermissions = listOf("使用情况访问（UsageStatsManager）"),
+            inputs = listOf("系统 UsageEvents：应用进 / 退前台、亮 / 灭屏、锁屏 / 解锁"),
+            outputs = listOf("原始事件 raw_events；屏幕在线 / 前台应用基础区间"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("需要系统「使用情况访问」", "不同厂商 ROM 的事件粒度可能不同"),
+        ),
+        ModuleManifest(
+            id = "source.media_session",
+            name = "通知使用权 + MediaSession",
+            version = VERSION,
+            type = ModuleType.SOURCE,
+            requiredPermissions = listOf("通知使用权（NotificationListenerService）"),
+            inputs = listOf("MediaSession 播放状态"),
+            outputs = listOf("后台音频时长"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("只能看到媒体会话，不能读取通知内容", "前台播放时不重复计入后台"),
+        ),
+        ModuleManifest(
+            id = "source.accessibility_placeholder",
+            name = "无障碍（占位）",
+            version = VERSION,
+            type = ModuleType.SOURCE,
+            requiredPermissions = listOf("无障碍服务（可选）"),
+            inputs = listOf("当前窗口包名 / 类名（仅内存）"),
+            outputs = listOf("占位：不参与计时校正"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("不读页面文字", "只把包名 / 类名记在内存，不落库", "未开启也能正常统计"),
+        ),
+        // ---- processor ----
+        ModuleManifest(
+            id = "processor.timeline",
+            name = "时间线状态机",
+            version = VERSION,
+            type = ModuleType.PROCESSOR,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("原始事件 raw_events"),
+            outputs = listOf("区间明细 sessions（前台 / 后台 / 亮灭屏）"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("依赖系统事件顺序", "跨天按本地时区切分"),
+        ),
+        ModuleManifest(
+            id = "processor.aggregation",
+            name = "聚合",
+            version = VERSION,
+            type = ModuleType.PROCESSOR,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("区间明细 sessions"),
+            outputs = listOf("session_agg（按本地小时 + 类型 + 包名）", "DaySummary"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("只按本地小时聚合，不保留页面原文"),
+        ),
+        ModuleManifest(
+            id = "processor.comparison",
+            name = "对照",
+            version = VERSION,
+            type = ModuleType.PROCESSOR,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("本应用实测", "系统数字（手动输入 / 截图 OCR）", "排除名单"),
+            outputs = listOf("实证对照结果（本应用实测 / 系统数字 / 差值）"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("系统数字需手动输入或本机 OCR", "不同系统统计口径可能不同"),
+        ),
+        ModuleManifest(
+            id = "processor.retention",
+            name = "保留清理",
+            version = VERSION,
+            type = ModuleType.PROCESSOR,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("raw_events", "sessions"),
+            outputs = listOf("session_agg", "system_numbers"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("明细最长 30 天硬上限", "每 6 小时清理一次", "聚合摘要与系统数字长期保留"),
+        ),
+        // ---- view ----
+        ModuleManifest(
+            id = "view.cards",
+            name = "四卡片（概览）",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("DaySummary（totalMs / screenMs / foregroundMs / backgroundAudioMs）"),
+            outputs = listOf("首页四卡片"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("v0.2 仅保存开关与排序，不改变首页展示"),
+        ),
+        ModuleManifest(
+            id = "view.hourly_chart",
+            name = "24 小时图",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("DaySummary.hourlyMs"),
+            outputs = listOf("24 小时分布柱状图"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("按本地小时聚合"),
+        ),
+        ModuleManifest(
+            id = "view.ranking",
+            name = "排行",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("DaySummary.apps", "DaySummary.audioApps"),
+            outputs = listOf("应用使用排行", "后台音频 Top3"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("最多展示前 8 个应用", "已排除系统组件与推送保活通道"),
+        ),
+        ModuleManifest(
+            id = "view.comparison_dialog",
+            name = "实证对照",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("本应用实测", "系统数字"),
+            outputs = listOf("实证对照对话框"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("系统数字需手动输入或截图识别"),
+        ),
+        ModuleManifest(
+            id = "view.pro_view",
+            name = "专业视图",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("DaySummary.hourlyMs", "排除名单统计", "已排除系统组件前台时长"),
+            outputs = listOf("专业视图对话框"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("简洁版与专业版均可用，不依赖专业版开关"),
+        ),
+    )
+
+    fun byType(type: ModuleType): List<ModuleManifest> = ALL.filter { it.type == type }
+
+    fun find(id: String): ModuleManifest? = ALL.firstOrNull { it.id == id }
+
+    /** 该模块在所属层内的默认顺序（按 ALL 中声明顺序）。 */
+    fun defaultOrder(type: ModuleType, id: String): Int =
+        byType(type).indexOfFirst { it.id == id }.coerceAtLeast(0)
+}
+
+/** 单个模块的持久化配置：启用状态 + 层内排序（数值越小越靠前）。 */
+data class ModuleSetting(val enabled: Boolean, val order: Int)
+
+sealed class TemplateParseResult {
+    data class Ok(
+        val settings: Map<String, ModuleSetting>,
+        val unknownIds: List<String>,
+        val missingIds: List<String>,
+    ) : TemplateParseResult()
+
+    data class Error(val message: String) : TemplateParseResult()
+}
+
+/**
+ * 配置模板的编解码与校验（手册 §6）。
+ *
+ * 模板结构：{"version":1,"modules":[{"id","type","enabled","order"}]}
+ * 只包含模块配置，不包含任何使用记录 / 时间数据。order 为同层内序号（0 起，越小越靠前）。
+ */
+object ProTemplate {
+    const val VERSION = 1
+    const val MAX_ORDER = 99
+    const val MANUAL_URL = "https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md"
+
+    /** 默认配置：全部启用，按内置声明顺序排序。 */
+    fun defaultSettings(): Map<String, ModuleSetting> {
+        val out = LinkedHashMap<String, ModuleSetting>()
+        for (type in ModuleType.entries) {
+            BuiltinModules.byType(type).forEachIndexed { index, m ->
+                out[m.id] = ModuleSetting(enabled = true, order = index)
+            }
+        }
+        return out
+    }
+
+    /** 同层内按 order 排序；order 相同则按内置声明顺序，保证稳定。 */
+    fun ordered(type: ModuleType, settings: Map<String, ModuleSetting>): List<ModuleManifest> =
+        BuiltinModules.byType(type).withIndex().sortedWith(
+            compareBy({ settings[it.value.id]?.order ?: Int.MAX_VALUE }, { it.index }),
+        ).map { it.value }
+
+    /** 将每层顺序规范化为 0..n-1，缺失的模块补默认值（启用 + 声明位置）。 */
+    fun normalize(settings: Map<String, ModuleSetting>): Map<String, ModuleSetting> {
+        val result = HashMap<String, ModuleSetting>()
+        for (type in ModuleType.entries) {
+            val list = BuiltinModules.byType(type)
+            val ordered = list.withIndex().sortedWith(
+                compareBy({ settings[it.value.id]?.order ?: Int.MAX_VALUE }, { it.index }),
+            )
+            ordered.forEachIndexed { index, entry ->
+                val id = entry.value.id
+                val old = settings[id] ?: ModuleSetting(enabled = true, order = index)
+                result[id] = old.copy(order = index)
+            }
+        }
+        val out = LinkedHashMap<String, ModuleSetting>()
+        for (m in BuiltinModules.ALL) {
+            result[m.id]?.let { out[m.id] = it }
+        }
+        return out
+    }
+
+    /** 上移 / 下移：delta = -1 或 +1，交换后重新规整为 0..n-1。 */
+    fun move(
+        type: ModuleType,
+        id: String,
+        delta: Int,
+        settings: Map<String, ModuleSetting>,
+    ): Map<String, ModuleSetting> {
+        val list = ordered(type, settings).toMutableList()
+        val from = list.indexOfFirst { it.id == id }
+        val to = from + delta
+        if (from < 0 || to !in list.indices) return settings
+        val tmp = list[from]
+        list[from] = list[to]
+        list[to] = tmp
+        val next = settings.toMutableMap()
+        list.forEachIndexed { index, m ->
+            val old = next[m.id] ?: ModuleSetting(enabled = true, order = index)
+            next[m.id] = old.copy(order = index)
+        }
+        return next
+    }
+
+    fun setEnabled(settings: Map<String, ModuleSetting>, id: String, enabled: Boolean): Map<String, ModuleSetting> {
+        val manifest = BuiltinModules.find(id) ?: return settings
+        val next = settings.toMutableMap()
+        val old = next[id] ?: ModuleSetting(enabled = true, order = BuiltinModules.defaultOrder(manifest.type, id))
+        next[id] = old.copy(enabled = enabled)
+        return next
+    }
+
+    fun enabledCount(settings: Map<String, ModuleSetting>): Int = settings.values.count { it.enabled }
+
+    /** 导出：字段与手册 §6 一致；顺序按层 + order 排列，便于人工阅读。 */
+    fun toJson(settings: Map<String, ModuleSetting>): String {
+        val normalized = normalize(settings)
+        val root = JSONObject()
+        root.put("version", VERSION)
+        val modules = JSONArray()
+        for (type in ModuleType.entries) {
+            for (m in ordered(type, normalized)) {
+                val s = normalized[m.id] ?: ModuleSetting(enabled = true, order = 0)
+                modules.put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("type", m.type.key)
+                        .put("enabled", s.enabled)
+                        .put("order", s.order),
+                )
+            }
+        }
+        root.put("modules", modules)
+        return root.toString(2)
+    }
+
+    /**
+     * 导入校验：JSON 合法、version 整数且为 1、modules 为非空数组；
+     * 每项 id / type / enabled / order 类型与范围合法；id 不得重复；内置模块 type 必须与定义一致。
+     * 未知模块条目被忽略（v0.2 不加载外部代码），模板未包含的内置模块保留当前配置。
+     */
+    fun parse(text: String, current: Map<String, ModuleSetting>): TemplateParseResult {
+        val raw = text.trim()
+        if (raw.isEmpty()) return TemplateParseResult.Error("文件内容为空")
+        val root = try {
+            JSONObject(raw)
+        } catch (e: Exception) {
+            return TemplateParseResult.Error("不是合法的 JSON 文件")
+        }
+        if (!root.has("version")) return TemplateParseResult.Error("缺少 version 字段")
+        val version = asIntInRange(root.opt("version"), Int.MIN_VALUE, Int.MAX_VALUE)
+            ?: return TemplateParseResult.Error("version 需为整数")
+        if (version != VERSION) {
+            return TemplateParseResult.Error("不支持的模板版本：$version（当前仅支持 $VERSION）")
+        }
+        val modulesValue = root.opt("modules")
+        if (modulesValue !is JSONArray) return TemplateParseResult.Error("缺少 modules 数组")
+        if (modulesValue.length() == 0) return TemplateParseResult.Error("modules 不能为空")
+
+        val imported = LinkedHashMap<String, ModuleSetting>()
+        val unknown = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (i in 0 until modulesValue.length()) {
+            val item = modulesValue.opt(i)
+            if (item !is JSONObject) return TemplateParseResult.Error("modules[$i] 不是对象")
+            val idValue = item.opt("id")
+            if (idValue !is String || idValue.isBlank()) {
+                return TemplateParseResult.Error("modules[$i].id 缺失或类型错误")
+            }
+            val id = idValue.trim()
+            if (!seen.add(id)) return TemplateParseResult.Error("模块重复：$id")
+            val typeValue = item.opt("type")
+            if (typeValue !is String) return TemplateParseResult.Error("modules[$i].type 缺失或类型错误")
+            val type = ModuleType.fromKey(typeValue)
+                ?: return TemplateParseResult.Error("modules[$i].type 非法：$typeValue（仅支持 source / processor / view）")
+            val enabledValue = item.opt("enabled")
+            if (enabledValue !is Boolean) {
+                return TemplateParseResult.Error("modules[$i].enabled 缺失或类型错误")
+            }
+            val order = asIntInRange(item.opt("order"), 0, MAX_ORDER)
+                ?: return TemplateParseResult.Error("modules[$i].order 需为 0..$MAX_ORDER 的整数")
+            val builtin = BuiltinModules.find(id)
+            if (builtin == null) {
+                // v0.2 不加载外部模块，未知条目只忽略。
+                unknown += id
+                continue
+            }
+            if (builtin.type != type) {
+                return TemplateParseResult.Error("模块 $id 的 type 与内置定义不一致")
+            }
+            imported[id] = ModuleSetting(enabled = enabledValue, order = order)
+        }
+
+        val merged = current.toMutableMap()
+        merged.putAll(imported)
+        val normalized = normalize(merged)
+        val missing = BuiltinModules.ALL.map { it.id }.filter { it !in imported }
+        return TemplateParseResult.Ok(normalized, unknown, missing)
+    }
+
+    private fun asIntInRange(value: Any?, min: Int, max: Int): Int? {
+        val number = value as? Number ?: return null
+        val d = number.toDouble()
+        if (d.isNaN() || d.isInfinite() || d != floor(d)) return null
+        if (d < min || d > max) return null
+        return d.toInt()
+    }
+}

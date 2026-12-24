@@ -1,6 +1,7 @@
 package com.wuyi.jianzhi.core.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -160,5 +161,91 @@ class EngineTest {
         // 不丢不多：聚合总量 + 保留明细 = 旧区间截止前总量 + 保留区间
         val total = (old1.end - old1.start) + (old2.end - old2.start) + (recent.end - recent.start)
         assertEquals(total, split.aggregated.sumOf { it.ms } + split.kept.sumOf { it.end - it.start })
+    }
+
+    @Test
+    fun `retention clamps legacy values to the 30 day hard cap`() {
+        val now = localMs(2026, 3, 1, 12)
+        val dayMs = 86_400_000L
+        assertEquals(30, Retention.MAX_DAYS)
+        // 旧版本可能存过 90 / 365 / 0（永久），非法负值也一样：明细一律只保留 30 天
+        for (days in listOf(90, 365, 0, -1, 31, 30)) {
+            assertEquals("clampDays($days)", 30, Retention.clampDays(days))
+            assertEquals("cutoff($days)", now - 30 * dayMs, Retention.cutoff(now, days))
+        }
+        // 短于硬上限的合法值保持原样，不被放大
+        assertEquals(7, Retention.clampDays(7))
+        assertEquals(now - 7 * dayMs, Retention.cutoff(now, 7))
+    }
+
+    @Test
+    fun `retention at the 30 day cutoff aggregates only the old part without double counting`() {
+        val now = localMs(2026, 3, 1, 12)
+        // 即使调用方传入旧版本的 90 天，截止线也必须是 30 天
+        val cutoff = Retention.cutoff(now, 90)
+        assertEquals(now - 30 * 86_400_000L, cutoff)
+
+        // 跨越 30 天截止线的区间：旧部分 45 分钟应聚合，后 20 分钟留在明细
+        val crossing = Session(
+            SessionKind.FOREGROUND, "com.a",
+            cutoff - 45 * 60_000L, cutoff + 20 * 60_000L,
+        )
+        // 完全超期的旧区间（1 小时）
+        val old = Session(
+            SessionKind.AUDIO_BACKGROUND, "com.b",
+            cutoff - 3 * 3_600_000L, cutoff - 2 * 3_600_000L,
+        )
+        // 完全在保留期内的区间
+        val recent = Session(
+            SessionKind.FOREGROUND, "com.c",
+            cutoff + 40 * 60_000L, cutoff + 60 * 60_000L,
+        )
+        val split = Retention.split(listOf(crossing, old, recent), cutoff, retentionZone)
+
+        // 只聚合截止线之前的旧部分：45m + 60m
+        assertEquals(45 * 60_000L + 3_600_000L, split.aggregated.sumOf { it.ms })
+        // 聚合桶全部早于 cutoff，不会与保留明细重叠
+        assertTrue(split.aggregated.all { it.hourStart < cutoff })
+        // 跨越区间只保留 cutoff 之后的尾巴，且 start 被截到 cutoff
+        assertEquals(
+            listOf(
+                Session(SessionKind.FOREGROUND, "com.a", cutoff, crossing.end),
+                recent,
+            ),
+            split.kept,
+        )
+        // 总量守恒：聚合 + 保留 = 原区间总量（不丢不多）
+        val original = (crossing.end - crossing.start) + (old.end - old.start) + (recent.end - recent.start)
+        assertEquals(original, split.aggregated.sumOf { it.ms } + split.kept.sumOf { it.end - it.start })
+
+        // 对已截断的保留明细再次执行同一截止线的切分：不产生新的聚合（不重复计）
+        val again = Retention.split(split.kept, cutoff, retentionZone)
+        assertTrue(again.aggregated.isEmpty())
+        assertEquals(split.kept, again.kept)
+    }
+
+    @Test
+    fun `cleanup only deletes detail tables and keeps session_agg and system_numbers`() {
+        // core:data 是 Android 库，cleanup 依赖 SQLite，无法在纯 JVM 的 engine 模块直接执行；
+        // 这里对仓储源码做回归守卫：cleanup 只删除 raw_events / sessions 明细，
+        // 绝不删除长期保留的 session_agg 与 system_numbers（clearAll 属于显式清空，不在此列）。
+        val repoFile = listOf(
+            java.io.File("../data/src/main/kotlin/com/wuyi/jianzhi/core/data/JianzhiRepository.kt"),
+            java.io.File("core/data/src/main/kotlin/com/wuyi/jianzhi/core/data/JianzhiRepository.kt"),
+        ).firstOrNull { it.isFile }
+        assertTrue("找不到 JianzhiRepository.kt", repoFile != null)
+        val source = repoFile!!.readText()
+        val start = source.indexOf("fun cleanup(")
+        val end = source.indexOf("fun clearAll(")
+        assertTrue("找不到 cleanup 实现", start >= 0 && end > start)
+        val cleanupBody = source.substring(start, end)
+        // 明细表被清理
+        assertTrue(cleanupBody.contains("db.delete(\"raw_events\""))
+        assertTrue(cleanupBody.contains("db.delete(\"sessions\""))
+        // 聚合摘要与系统数字不被删除
+        assertFalse(cleanupBody.contains("db.delete(\"session_agg\""))
+        assertFalse(cleanupBody.contains("db.delete(\"system_numbers\""))
+        // 清理必须经过 30 天硬上限的 cutoff，而不是直接使用调用方传入的天数
+        assertTrue(cleanupBody.contains("Retention.cutoff(now, retentionDays)"))
     }
 }

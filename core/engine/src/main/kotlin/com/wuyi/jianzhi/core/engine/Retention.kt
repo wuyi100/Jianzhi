@@ -24,6 +24,20 @@ data class RetentionSplit(
  * 跨越 cutoff 的区间只聚合旧部分并把保留区间截到 cutoff，保证旧数据不重复计算。
  */
 object Retention {
+    /** 方案 §4：明细数据（raw_events / sessions）保留天数硬上限，锁死 30 天。 */
+    const val MAX_DAYS = 30
+
+    private const val DAY_MS = 86_400_000L
+
+    /**
+     * 把调用方传入的保留天数夹取到 30 天硬上限：
+     * 旧版的「永久」(<=0) 与超过 30 天（90/365 等）一律按 30 天执行，1..30 天原样保留。
+     */
+    fun clampDays(days: Int): Int = if (days in 1..MAX_DAYS) days else MAX_DAYS
+
+    /** 保留截止时间戳：早于该时间的明细应被清理。任何传入值都不会让明细保留超过 30 天。 */
+    fun cutoff(now: Long, days: Int): Long = now - clampDays(days) * DAY_MS
+
     fun split(sessions: List<Session>, cutoff: Long, zone: ZoneId = ZoneId.systemDefault()): RetentionSplit {
         val agg = LinkedHashMap<Triple<Long, SessionKind, String?>, Long>()
         val kept = ArrayList<Session>()
