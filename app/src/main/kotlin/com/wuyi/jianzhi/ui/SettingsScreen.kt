@@ -36,7 +36,9 @@ import androidx.compose.ui.unit.dp
 import com.wuyi.jianzhi.AppViewModel
 import com.wuyi.jianzhi.UiState
 import com.wuyi.jianzhi.core.collect.PermissionUtils
+import com.wuyi.jianzhi.core.collect.oem.DeviceIdentityReader
 import com.wuyi.jianzhi.core.engine.DefaultExclusions
+import com.wuyi.jianzhi.core.engine.oem.OemAdapterRegistry
 
 @Composable
 fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
@@ -44,6 +46,8 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
     var newPkg by rememberSaveable { mutableStateOf("") }
     var showClear by rememberSaveable { mutableStateOf(false) }
     var showPicker by rememberSaveable { mutableStateOf(false) }
+    var showOemGuide by rememberSaveable { mutableStateOf(false) }
+    val oemGuide = OemAdapterRegistry.adapterFor(DeviceIdentityReader.read()).guide()
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.refresh()
     }
@@ -91,6 +95,27 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                 action = { context.startActivity(PermissionUtils.batterySettingsIntent()) },
                 grantedText = "不受限制",
                 actionText = "去开启",
+            )
+        }
+
+        // v0.2.2 REQ-007：统一安卓框架 + 品牌分支引导入口。
+        JianzhiCard {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("后台保活适配", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "当前分支：${oemGuide.displayName} · ${oemGuide.systemName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                OutlinedButton(onClick = { showOemGuide = true }) { Text("查看引导") }
+            }
+            Text(
+                "检测标准权限，并按厂商分支显示自启动 / 后台活动说明与跳转入口。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp),
             )
         }
 
@@ -232,5 +257,13 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
 
     if (showPicker) {
         ExclusionPicker(state = state, vm = vm, onDismiss = { showPicker = false })
+    }
+
+    if (showOemGuide) {
+        OemGuideDialog(
+            state = state,
+            onDismiss = { showOemGuide = false },
+            onRefresh = { vm.refresh() },
+        )
     }
 }

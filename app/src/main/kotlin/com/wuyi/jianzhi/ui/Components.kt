@@ -3,6 +3,7 @@ package com.wuyi.jianzhi.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -36,6 +37,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import com.wuyi.jianzhi.core.engine.TimeFormat
 import java.time.LocalTime
@@ -53,8 +55,15 @@ fun SectionTitle(text: String) {
 }
 
 @Composable
-fun StatCard(title: String, value: String, sub: String, modifier: Modifier = Modifier) {
-    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface, modifier = modifier) {
+fun StatCard(
+    title: String,
+    value: String,
+    sub: String,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
+    val rootModifier = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
+    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface, modifier = rootModifier) {
         Column(Modifier.padding(16.dp)) {
             Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(6.dp))
@@ -66,8 +75,70 @@ fun StatCard(title: String, value: String, sub: String, modifier: Modifier = Mod
                 ),
             )
             Spacer(Modifier.height(2.dp))
-            Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // v0.2.2 REQ-001：卡片底部说明小字统一缩小，避免抢数值层级。
+            Text(
+                sub,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+    }
+}
+
+/** 应用名称兜底：读取失败时回退包名。供图表 / 选择器 / 详情共用。 */
+@Composable
+fun rememberAppLabel(pkg: String): String {
+    val context = LocalContext.current
+    return remember(pkg) {
+        try {
+            context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (e: Exception) {
+            pkg
+        }
+    }
+}
+
+@Composable
+fun rememberAppIcon(pkg: String): androidx.compose.ui.graphics.ImageBitmap? {
+    val context = LocalContext.current
+    return remember(pkg) {
+        try {
+            context.packageManager.getApplicationIcon(context.packageManager.getApplicationInfo(pkg, 0))
+                .toBitmap(96, 96).asImageBitmap()
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
+
+@Composable
+fun AppIdentityRow(pkg: String, modifier: Modifier = Modifier) {
+    val label = rememberAppLabel(pkg)
+    val icon = rememberAppIcon(pkg)
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier.fillMaxWidth()) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)),
+            )
+        } else {
+            Box(
+                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label.take(1), style = MaterialTheme.typography.titleLarge)
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            label,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -101,7 +172,14 @@ fun HourlyChart(hourly: List<Long>, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun AppUsageRow(pkg: String, ms: Long, maxMs: Long, kindLabel: String? = null) {
+fun AppUsageRow(
+    pkg: String,
+    ms: Long,
+    maxMs: Long,
+    kindLabel: String? = null,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val (label, icon) = remember(pkg) {
         try {
@@ -114,9 +192,14 @@ fun AppUsageRow(pkg: String, ms: Long, maxMs: Long, kindLabel: String? = null) {
             pkg to null
         }
     }
+    val rowModifier = if (onClick != null) {
+        modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 6.dp)
+    } else {
+        modifier.fillMaxWidth().padding(vertical = 6.dp)
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        modifier = rowModifier,
     ) {
         if (icon != null) {
             Image(

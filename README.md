@@ -7,13 +7,13 @@
 
 声明：下面的项目内容非开发者撰写，可能出现与实际情况不符的状况，请以实际为标准，具体功能经供参考（实际上是对AI幻觉没招了）。
 
-* 版本：v0.2.1（`versionName` 0.2.1，`versionCode` 3；对应方案 v0.2.1）
+* 版本：v0.2.2（`versionName` 0.2.2，`versionCode` 4；对应方案 v0.2.2）
 
 * 目标平台：Android 10+（minSdk 29，targetSdk 35），首发测试机「红米 K30 Pro」，优先适配小米 HyperOS
 
 * 仓库：[https://github.com/wuyi100/Jianzhi](https://github.com/wuyi100/Jianzhi)
 
-* 文档：专业版操作手册 [docs/PRO_MANUAL.md](./docs/PRO_MANUAL.md)（[GitHub 在线版](https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md)）
+* 文档：专业版操作手册 [docs/PRO_MANUAL.md](./docs/PRO_MANUAL.md)（[GitHub 在线版](https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md)）、v0.2.2 真机验收清单 [docs/v0.2.2_真机验收清单.md](./docs/v0.2.2_真机验收清单.md)
 
 * 反馈：GitHub Issues
 
@@ -83,9 +83,9 @@
 
 * **一个 App，两种形态**：默认「简洁版」，定位是系统原生应用的上位替代；首页右上角「专业版」开关只控制底部
 
-  「配置」入口是否出现，开启后底部为 设置 / 今天 / 配置 / 关于。v0.2.1 的配置页是骨架：管理内置模块的启用与排序、
+  「配置」入口是否出现，开启后底部为 设置 / 今天 / 配置 / 关于。v0.2.2 的配置页是骨架：管理内置模块的启用与排序、
 
-  导入导出配置模板（不加载外部代码、不改变采集行为）；「专业视图」按钮在简洁版也可见。用 Shizuku / root 采后台
+  导入导出配置模板（不加载外部代码、不改变采集行为）；「可视化视图」按钮在简洁版也可见。用 Shizuku / root 采后台
 
   存活、耗电等能力、第三方插件与外部自动化接口属于后续规划，留给愿意折腾的用户和社区。
 
@@ -126,11 +126,11 @@
 
   后台音频用独立状态机采样，当前台应用正在播放时不会重复计入后台。
 
-* 前台服务每 2 秒轮询一次；**首次启动直接回放系统最近 24 小时的 UsageEvents** 重建「亮屏解锁 / 当前前台应用」
+* 前台服务每 2 秒轮询一次；**首次启动 / 用户暂停后恢复**会回放系统最近 24 小时的 UsageEvents 重建「亮屏解锁 / 当前前台应用」
 
-  状态（不写库，因为首次启动本地库还是空的）；之后重启 / 恢复用本地保存的状态机状态续上，空白时段不计入；
+  状态（不写库，从未闭合状态从当前时间重新计时）；**服务被系统杀掉后重启**时，从上次持久化的状态和 `lastEventTs` 回放缺失事件并写库，
 
-  服务初始化放在协程里异步执行，不阻塞启动。
+  不再静默丢弃后台期间的时段（v0.2.2 BUG-001 修复）；后台音频没有历史采样，重启后从当前时间重新开始。服务初始化放在协程里异步执行，不阻塞启动。
 
 * 引导页点「同意并继续」后，若已授予使用情况访问且未暂停，会自动开始采集。
 
@@ -195,17 +195,17 @@
 
   模型只写叙述。
 
-## 四、当前功能（v0.2.1）
+## 四、当前功能（v0.2.2）
 
 ### 首页（今天）
 
 * **底部导航**：简洁版为 设置 / 今天 / 关于；开启专业版后为 设置 / 今天 / 配置 / 关于
 
-* **概览四卡片**：总计、屏幕在线、前台应用、后台音频（暂停时显示上次结果）
+* **概览四卡片**：总计、屏幕在线、前台应用、后台音频（暂停时显示上次结果）；卡片底部说明小字已缩小；四张卡片均可点击，从卡片位置放大渐变展开内容区（不盖顶部栏与底部导航），关闭时反向收回
 
 * **24 小时分布**：按小时展示前台 + 后台音频时长柱状图，并标出峰值
 
-* **应用使用排行 / 后台音频排行**：按包名展示时长，带应用图标（应用 Top 8、后台音频 Top 3）
+* **应用使用排行 / 后台音频排行**：统一排行按「前台 + 后台音频总时长」降序，带应用图标（首页预览 Top 8、后台音频 Top 3）；点击「应用使用排行」展开完整列表（按总时长降序），点击单个应用进入详情：图标/名称 → 前台时长 → 后台时长 → 总时长 → 占比分布（本应用前台/后台构成 + 占全部软件总时长）→ 24 小时分布
 
 * **实证对照**：首页小按钮打开对话框，输入 / 保存 / 从系统截图本地 OCR 识别 / 清除系统数字都在对话框内完成；
 
@@ -213,9 +213,7 @@
 
   与本应用前台实测对比差值并列出可能原因，另附 UsageStats 自算口径对照
 
-* **专业视图**：位于「前台应用 / 后台音频」一行上方的整宽按钮，简洁版与专业版都可见。对话框展示每小时总时长
-
-  （柱状图 + 非零小时列表）、已排除系统组件前台时长、排除名单统计（内置生效 / 已取消、自定义、生效合计）
+* **可视化视图**：位于「前台应用 / 后台音频」一行上方的整宽按钮，简洁版与专业版都可见。弹层顶部 4 个 Tab：占比 / 时间线 / 折线图 / 柱状图，默认时间线；右上角「数据」按钮用底部弹层展示原文字列表（非零小时列表、已排除系统组件前台时长、排除名单统计）。占比 Tab 为三个上下排列的环形图：各应用前台占比（Top5 + 其他）、后台音频占比（应用选择器，只列当天有后台音频且非排除名单的应用；并排展示占后台总时长 / 占全部软件总时长）、全部软件总时长占比（Top5 + 其他）。时间线为每小时总时长曲线，折线图为当天累计使用趋势，柱状图为原每小时总时长柱状图
 
 * **专业版开关**：首页右上角。只切换底部「配置」入口是否出现，不改变首页内容、采集行为与保留规则；
 
@@ -223,19 +221,19 @@
 
 * 首次启动有隐私说明与同意页；权限不足、记录暂停时顶部给出提示与入口；同意后自动开始采集
 
-### 配置（专业版，v0.2.1 骨架）
+### 配置（专业版，v0.2.2 骨架）
 
 * **数据源与权限状态**：展示 UsageStats、通知使用权 + MediaSession、无障碍占位的开启状态；第三方自动化 / 外部接口、
 
-  Shizuku、root 标注「待开放」，v0.2.1 不提供开启入口也不会采集
+  Shizuku、root 标注「待开放」，v0.2.2 不提供开启入口也不会采集
 
-* **模块管理**：按 `source` / `processor` / `view` 分组展示 12 个内置模块的 manifest（id / name / version /
+* **模块管理**：按 `source` / `processor` / `view` 分组展示 13 个内置模块的 manifest（id / name / version /
 
   requiredPermissions / inputs / outputs / configSchema / limitations / origin）；支持启用 / 停用、上移 / 下移，
 
-  并保存到本机 SharedPreferences（`jianzhi_pro_config`）。v0.2.1 仅保存开关与排序，不改变当前采集行为、不加载外部代码
+  并保存到本机 SharedPreferences（`jianzhi_pro_config`）。v0.2.2 仅保存开关与排序，不改变当前采集行为、不加载外部代码
 
-* **展示面板**：首页卡片开关 / 排序的预留位置，v0.2.1 不改变首页布局
+* **展示面板**：首页卡片开关 / 排序的预留位置，v0.2.2 不改变首页布局
 
 * **配置模板**：导出到 `下载/简知/jianzhi_pro_template_yyyyMMdd_HHmmss.json`；导入通过系统文件选择器选择 JSON
 
@@ -245,13 +243,15 @@
 
   不上传本地数据；找不到浏览器时提示）
 
-* **专业版说明**：明确区分「当前可用」与「规划中」，规划项不会在 v0.2.1 生效
+* **专业版说明**：明确区分「当前可用」与「规划中」，规划项不会在 v0.2.2 生效
 
 ### 设置
 
 * 权限面板：使用情况访问、通知使用权、无障碍服务（可选）、通知权限、电池优化。电池优化已关闭时显示
 
   「不受限制」与「已关闭电池优化，后台记录不受限制」，未关闭时提示「建议设为『不限制』，避免后台被杀」并提供「去开启」
+
+* 后台保活适配（v0.2.2）：新增「查看引导」入口，显示当前厂商分支（小米 / vivo / OPPO / 荣耀 / 华为 Android·EMUI / 其他 Android；鸿蒙显示暂不支持）；检测使用情况访问、通知使用权、通知权限、电池优化状态，并按厂商分支显示自启动 / 后台活动说明与跳转按钮；厂商自启动 / 后台活动开关无法可靠检测，只做手动引导，不伪造「已开启」状态
 
 * 记录开关（暂停 / 继续）
 
@@ -297,7 +297,7 @@
 
 保存在本地 `test-artifacts/`（已加入 `.gitignore`，不入库）。结果如下：
 
-> 说明：以下为 v0.1.0 首轮真机实测的历史记录，保留当时原文；其中 90 天保留、旧版实证对照卡片等描述已不适用于 v0.2.1。
+> 说明：以下为 v0.1.0 首轮真机实测的历史记录，保留当时原文；其中 90 天保留、旧版实证对照卡片等描述已不适用于 v0.2.2。
 > v0.2.1 的 USB 调试走查记录见本节末尾「v0.2.1 USB 调试走查」。
 
 
@@ -377,14 +377,16 @@
 
 ```
 app/                    界面层：Compose + NavigationBar（简洁版 设置 / 今天 / 关于；专业版 设置 / 今天 / 配置 / 关于）、
-                        ConfigScreen / ProViewDialog / ComparisonDialog / ExclusionPicker、
+                        ConfigScreen / VisualizationDialog / VisualizationCharts / OemGuideDialog / ComparisonDialog / ExclusionPicker、
                         util/ProModules（内置模块 manifest、模板 JSON 编解码与校验）、util/ProConfigStore（配置持久化与模板文件读写）、
                         OCR、更新检查
 core/
-  engine/               纯 Kotlin 时间线引擎（JVM 单测）：TimelineMachine、AudioMachine、Aggregation、Comparison、Retention
+  engine/               纯 Kotlin 时间线引擎（JVM 单测）：TimelineMachine、AudioMachine、Aggregation、Comparison、Retention、
+                        oem（OemDetector / OemAdapterRegistry / 各厂商分支与引导文案）
   data/                 SQLite 数据库（sessions / raw_events / session_agg / system_numbers）、AppPrefs（SharedPreferences）、JianzhiRepository
   collect/              CollectorService、UsageCollector、MediaCollector、
-                        JianzhiNotificationListener、JianzhiAccessibilityService、BootReceiver、PermissionUtils
+                        JianzhiNotificationListener、JianzhiAccessibilityService、BootReceiver、PermissionUtils、
+                        oem（DeviceIdentityReader、OemSettingsNavigator）
 ```
 
 ## 七、构建
@@ -420,8 +422,8 @@ core/
 
 APK 产物：`app/build/outputs/apk/debug/app-debug.apk`
 
-> v0.2.1 开发验证：`:core:engine:test`（EngineTest 13 个用例）与 `:app:assembleDebug` 均 BUILD SUCCESSFUL；
-> 目前仅完成 USB 调试走查，**正式真机验收尚未进行**，待首次正式真机验收完成后再补充验收记录。
+> v0.2.2 开发验证：`:core:engine:test`（EngineTest 13 个用例 + OemAdapterTest 4 个用例）与 `:app:assembleDebug` 均 BUILD SUCCESSFUL；
+> 目前没有荣耀 / vivo / OPPO / 华为真机，仅完成模拟 Build 分支单测与 Debug 构建，**真机验收尚未进行**，待完成后再补充验收记录。
 
 ## 八、隐私与开源说明
 
@@ -456,7 +458,8 @@ APK 产物：`app/build/outputs/apk/debug/app-debug.apk`
 | -- | -- | -- |
 | v0.1.0 首轮 | P0/P1：可行性验证 + 简洁版骨架（权限引导、采集、存储、四卡片、24h 柱状、排行、实证对照、导出） | 已完成并真机实测（红米 K30 Pro） |
 | v0.2.1 | 30 天保留硬上限与升级清理、底部导航、专业版开关行为、独立配置页、模块管理骨架、配置模板导入导出、专业视图入口、实证对照对话框、排除名单图标网格、电池优化文案修复 | 开发完成（`:core:engine:test`、`:app:assembleDebug` 通过）；仅完成 USB 调试走查，正式真机验收待进行 |
-| v0.2.1 后续规划 | 标签 + 时间段模板 + L2 页面识别；AI 分析（摘要 JSON + 多厂商 API + 日报 / 周报 + 应用内反馈） | 规划中 |
+| v0.2.2 | 首页四卡片原地展开、统一应用排行与单应用详情、「可视化视图」（占比环形图 / 时间线 / 折线图 / 柱状图 / 数据底部弹层）、安卓多厂商后台保活与权限适配分支、服务重启缺失时段回放 | 开发完成（引擎单测 + Debug 构建通过）；模拟 Build 分支已验证，真机验收待进行 |
+| v0.2.2 后续规划 | 标签 + 时间段模板 + L2 页面识别；AI 分析（摘要 JSON + 多厂商 API + 日报 / 周报 + 应用内反馈）；电脑端（REQ-003）、服务器同步（REQ-004）、后台软件活动（REQ-006）暂缓 | 规划中 |
 | v0.3+ 专业版 | 插件体系与本地模块包、Shizuku / root 数据源、第三方自动化 / 外部接口 | 规划中 |
 | 发布 | GitHub 测试版（Beta）+ 收集反馈迭代、正式版 + 赞助入口 | 待开始 |
 

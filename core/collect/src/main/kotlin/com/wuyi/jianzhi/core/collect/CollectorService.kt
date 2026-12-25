@@ -79,8 +79,8 @@ class CollectorService : Service() {
         synchronized(lock) {
             val now = System.currentTimeMillis()
             if (prefs.freshStart) {
-                // dry-run 回放系统最近 24h 事件，恢复「亮屏解锁 / 当前前台应用」状态（不写库）。
-                // 读系统事件而不是自己的库：首次启动时本地库为空，只有系统里才有刚过去的状态。
+                // 首次安装 / 用户暂停后恢复：dry-run 回放系统最近 24h 事件恢复当前状态（不写库），
+                // 未闭合段从 now 重新计时，避免把暂停期间的空白算进去。
                 val temp = TimelineMachine()
                 val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
                 for (e in events) temp.onEvent(e)
@@ -91,14 +91,38 @@ class CollectorService : Service() {
                 lastEventTs = now
                 prefs.freshStart = false
             } else {
+                // 服务被系统杀掉后重启（v0.2.2 BUG-001 修复）：
+                // 从上次持久化的状态与 lastEventTs 回放缺失的 UsageEvents 并写库，
+                // 不再静默丢弃后台期间的时段。音频没有历史采样，只能从 now 重新开始。
                 machine = TimelineMachine(TimelineState.decode(prefs.timelineState))
                 audio = AudioMachine(AudioState.decode(prefs.audioState))
-                // 服务被杀后到重启之间的空白不计入；未闭合段起点重置到 now
-                machine.rebase(now)
+                val savedLast = prefs.lastEventTs
+                val from = if (savedLast > 0L && now - savedLast <= REBUILD_WINDOW_MS) {
+                    savedLast
+                } else {
+                    now - REBUILD_WINDOW_MS
+                }
+                val events = usage.pollEvents(from, now)
+                if (events.isNotEmpty() && savedLast > 0L) {
+                    repo.ingest(events)
+                    val closed = ArrayList<Session>()
+                    for (e in events) closed += machine.onEvent(e)
+                    repo.storeSessions(closed)
+                } else if (events.isEmpty()) {
+                    // 读不到事件（权限被收回等）时不要把空白时段算进使用时长。
+                    machine.rebase(now)
+                } else if (savedLast <= 0L) {
+                    // 没有可用起点时只重建当前状态，不写历史。
+                    val temp = TimelineMachine()
+                    for (e in events) temp.onEvent(e)
+                    machine = temp
+                    machine.rebase(now)
+                }
                 audio.rebase(now)
                 lastEventTs = now
             }
             prefs.lastEventTs = lastEventTs
+            prefs.freshStart = false
             persistState()
         }
     }
@@ -152,12 +176,19 @@ class CollectorService : Service() {
         loopJob?.cancel()
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            val closed = machine.flush(now, reset = true) + audio.flush(now, reset = true)
-            repo.storeSessions(closed)
-            prefs.timelineState = TimelineState().encode()
-            prefs.audioState = AudioState().encode()
-            prefs.lastEventTs = now
-            prefs.freshStart = true
+            if (prefs.paused) {
+                // 用户主动暂停：闭合当前段并重置，下次恢复从 now 重新开始。
+                val closed = machine.flush(now, reset = true) + audio.flush(now, reset = true)
+                repo.storeSessions(closed)
+                prefs.timelineState = TimelineState().encode()
+                prefs.audioState = AudioState().encode()
+                prefs.lastEventTs = now
+                prefs.freshStart = true
+            } else {
+                // 非暂停状态下被系统销毁：保留状态机和 lastEventTs，下次启动回放缺失事件。
+                persistState()
+                prefs.freshStart = false
+            }
         }
         CollectorState.clearOpen()
         running = false

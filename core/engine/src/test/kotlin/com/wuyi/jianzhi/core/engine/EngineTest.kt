@@ -91,6 +91,19 @@ class EngineTest {
         assertEquals(60_000L, s.hourlyMs[1])
         assertEquals("com.tencent.mm", s.apps.first().pkg)
         assertEquals("com.netease.cloudmusic", s.audioApps.first().pkg)
+
+        // v0.2.2：统一应用排行 = 前台 + 后台音频总时长；并保留单应用 24 小时总时长。
+        assertEquals(2, s.appSummaries.size)
+        assertEquals("com.tencent.mm", s.appSummaries.first().pkg)
+        assertEquals(600_000L, s.appSummaries.first().foregroundMs)
+        assertEquals(0L, s.appSummaries.first().backgroundAudioMs)
+        assertEquals(600_000L, s.appSummaries.first().totalMs)
+        val music = s.appSummaries.first { it.pkg == "com.netease.cloudmusic" }
+        assertEquals(0L, music.foregroundMs)
+        assertEquals(60_000L, music.backgroundAudioMs)
+        assertEquals(60_000L, music.totalMs)
+        assertEquals(60_000L, s.appHourlyMs["com.netease.cloudmusic"]?.get(1))
+        assertEquals(600_000L, s.appHourlyMs["com.tencent.mm"]?.get(0))
     }
 
     @Test

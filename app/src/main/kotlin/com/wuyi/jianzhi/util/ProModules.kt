@@ -117,6 +117,22 @@ object BuiltinModules {
             configSchema = CONFIG_SCHEMA,
             limitations = listOf("明细最长 30 天硬上限", "每 6 小时清理一次", "聚合摘要与系统数字长期保留"),
         ),
+        ModuleManifest(
+            id = "processor.oem_adaptation",
+            name = "厂商后台适配",
+            version = VERSION,
+            type = ModuleType.PROCESSOR,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("Build 品牌信息", "标准权限状态"),
+            outputs = listOf("统一安卓框架 + 品牌分支引导", "后台缺失时段回放恢复"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf(
+                "覆盖小米 / vivo / OPPO / 荣耀 / 华为 Android 分支",
+                "鸿蒙与 iOS 暂不支持",
+                "厂商自启动 / 后台活动开关只做手动引导，不伪造检测状态",
+                "不自动修改系统设置",
+            ),
+        ),
         // ---- view ----
         ModuleManifest(
             id = "view.cards",
@@ -146,10 +162,10 @@ object BuiltinModules {
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
-            inputs = listOf("DaySummary.apps", "DaySummary.audioApps"),
-            outputs = listOf("应用使用排行", "后台音频 Top3"),
+            inputs = listOf("DaySummary.appSummaries", "DaySummary.audioApps"),
+            outputs = listOf("统一应用使用排行", "完整应用排行", "单应用详情"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("最多展示前 8 个应用", "已排除系统组件与推送保活通道"),
+            limitations = listOf("首页预览前 8 个应用", "完整列表按总时长（前台 + 后台音频）降序", "已排除系统组件与推送保活通道"),
         ),
         ModuleManifest(
             id = "view.comparison_dialog",
@@ -164,14 +180,21 @@ object BuiltinModules {
         ),
         ModuleManifest(
             id = "view.pro_view",
-            name = "专业视图",
+            name = "可视化视图",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
-            inputs = listOf("DaySummary.hourlyMs", "排除名单统计", "已排除系统组件前台时长"),
-            outputs = listOf("专业视图对话框"),
+            inputs = listOf(
+                "DaySummary.hourlyMs",
+                "DaySummary.apps",
+                "DaySummary.audioApps",
+                "DaySummary.appSummaries",
+                "排除名单统计",
+                "已排除系统组件前台时长",
+            ),
+            outputs = listOf("可视化视图对话框（占比 / 时间线 / 折线图 / 柱状图）", "数据底部弹层"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("简洁版与专业版均可用，不依赖专业版开关"),
+            limitations = listOf("简洁版与专业版均可用，不依赖专业版开关", "保留旧模块 id 以兼容既有配置模板"),
         ),
     )
 

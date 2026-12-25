@@ -36,7 +36,7 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
         JianzhiCard {
             Text("简知", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(
-                "v0.2.1 · 本地使用时长记录",
+                "v0.2.2 · 本地使用时长记录",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

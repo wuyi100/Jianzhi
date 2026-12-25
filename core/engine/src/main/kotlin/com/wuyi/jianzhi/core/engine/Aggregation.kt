@@ -29,6 +29,18 @@ object DefaultExclusions {
 
 data class AppDuration(val pkg: String, val ms: Long)
 
+/**
+ * 统一应用口径（v0.2.2）：应用排行按「前台 + 后台音频」的总时长排序；
+ * 单应用详情仍可拆分前台 / 后台 / 总时长。
+ */
+data class AppSummary(
+    val pkg: String,
+    val foregroundMs: Long,
+    val backgroundAudioMs: Long,
+) {
+    val totalMs: Long get() = foregroundMs + backgroundAudioMs
+}
+
 data class DaySummary(
     val dayStart: Long,
     val dayEnd: Long,
@@ -43,10 +55,14 @@ data class DaySummary(
     /** 24 个小时桶：前台 + 后台音频 */
     val hourlyMs: List<Long>,
     val hourlyScreenMs: List<Long>,
-    /** 应用前台时长排行（已排除） */
+    /** 应用前台时长排行（已排除，保留旧字段供导出/兼容使用） */
     val apps: List<AppDuration>,
     /** 后台音频排行 */
     val audioApps: List<AppDuration>,
+    /** 统一应用排行：前台 + 后台音频总时长，降序（v0.2.2 首页/卡片/可视化使用） */
+    val appSummaries: List<AppSummary> = emptyList(),
+    /** 各应用 24 小时总时长（前台 + 后台音频），key 为包名 */
+    val appHourlyMs: Map<String, List<Long>> = emptyMap(),
     /** 被排除名单里的前台时长（仅用于解释对照差异） */
     val excludedForegroundMs: Long,
 )
@@ -68,6 +84,9 @@ object Aggregation {
         val hourlyScreen = LongArray(24)
         val apps = HashMap<String, Long>()
         val audioApps = HashMap<String, Long>()
+        val appHourly = HashMap<String, LongArray>()
+
+        fun appBucket(pkg: String): LongArray = appHourly.getOrPut(pkg) { LongArray(24) }
 
         for (s in sessions) {
             if (s.end <= s.start) continue
@@ -89,6 +108,7 @@ object Aggregation {
                         foreground += d
                         apps[pkg] = (apps[pkg] ?: 0L) + d
                         distribute(hourly, a, b, dayStart)
+                        distribute(appBucket(pkg), a, b, dayStart)
                     }
                 }
 
@@ -98,9 +118,23 @@ object Aggregation {
                         audio += d
                         audioApps[pkg] = (audioApps[pkg] ?: 0L) + d
                         distribute(hourly, a, b, dayStart)
+                        distribute(appBucket(pkg), a, b, dayStart)
                     }
                 }
             }
+        }
+
+        // v0.2.2 统一应用排行：前台 + 后台音频总时长；两个来源都只含非排除应用。
+        val allPkgs = (apps.keys + audioApps.keys)
+        val appSummaries = allPkgs.map { pkg ->
+            AppSummary(
+                pkg = pkg,
+                foregroundMs = apps[pkg] ?: 0L,
+                backgroundAudioMs = audioApps[pkg] ?: 0L,
+            )
+        }.sortedByDescending { it.totalMs }
+        val appHourlyMs = allPkgs.associateWith { pkg ->
+            appHourly[pkg]?.toList() ?: List(24) { 0L }
         }
 
         return DaySummary(
@@ -114,6 +148,8 @@ object Aggregation {
             hourlyScreenMs = hourlyScreen.toList(),
             apps = apps.map { AppDuration(it.key, it.value) }.sortedByDescending { it.ms },
             audioApps = audioApps.map { AppDuration(it.key, it.value) }.sortedByDescending { it.ms },
+            appSummaries = appSummaries,
+            appHourlyMs = appHourlyMs,
             excludedForegroundMs = excludedFg,
         )
     }
