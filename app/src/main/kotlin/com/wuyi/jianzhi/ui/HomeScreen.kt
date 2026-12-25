@@ -1,5 +1,6 @@
 package com.wuyi.jianzhi.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -277,13 +278,18 @@ private fun RankingOverlayHost(
         ),
         modifier = modifier,
     ) {
-        RankingOverlay(state = state, onClose = onClose)
+        RankingOverlay(state = state, onClose = onClose, backEnabled = visible)
     }
 }
 
 @Composable
-private fun RankingOverlay(state: UiState, onClose: () -> Unit) {
+private fun RankingOverlay(state: UiState, onClose: () -> Unit, backEnabled: Boolean) {
     var selectedPkg by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // 系统返回键：详情页先回排行，排行层再关闭；仅在展开层可见时接管。
+    BackHandler(enabled = backEnabled) {
+        if (selectedPkg != null) selectedPkg = null else onClose()
+    }
 
     Surface(
         color = MaterialTheme.colorScheme.background,
