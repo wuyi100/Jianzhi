@@ -13,13 +13,42 @@
 
 * 仓库：[https://github.com/wuyi100/Jianzhi](https://github.com/wuyi100/Jianzhi)
 
-* 文档：专业版操作手册 [docs/PRO_MANUAL.md](./docs/PRO_MANUAL.md)（[GitHub 在线版](https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md)）、v0.2.2 真机验收清单 [docs/v0.2.2_真机验收清单.md](./docs/v0.2.2_真机验收清单.md)
+* 文档：专业版操作手册 [docs/PRO_MANUAL.md](./docs/PRO_MANUAL.md)（[GitHub 在线版](https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md)）、v0.2.2 真机验收清单 [docs/v0.2.2_真机验收清单.md](./docs/v0.2.2_真机验收清单.md)、v0.2.2 测试摘要 [docs/v0.2.2_测试摘要.md](./docs/v0.2.2_测试摘要.md)
+
+* 发布：[v0.2.2 测试版 Release](https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2)
 
 * 反馈：GitHub Issues
 
 * 许可证：[非商业源码许可 v1.0](./LICENSE)（可改须注明修改处，禁止未授权商用）
 
+### 下载与安装（v0.2.2 测试版）
 
+* GitHub 仓库：<https://github.com/wuyi100/Jianzhi>
+* Release 页面：<https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2>
+* APK 直链：<https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk>
+
+**PowerShell 直接下载**
+
+```powershell
+$apk = "$env:USERPROFILE\Downloads\Jianzhi-v0.2.2-debug.apk"
+Invoke-WebRequest -Uri "https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk" -OutFile $apk
+# 已连接 USB 调试时可直接覆盖安装
+adb install -r $apk
+```
+
+没有安装 adb 时，运行前两行后手动打开 `$apk` 安装；也可以把 APK 传到手机安装。Debug 签名仅用于测试，安装时需允许未知来源应用。
+
+**交给 AI 下载安装**
+
+把下面这段直接发给支持本地电脑或终端的 AI：
+
+```text
+请帮我下载并安装简知 v0.2.2 测试版：
+仓库：https://github.com/wuyi100/Jianzhi
+Release：https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2
+APK：https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk
+下载到电脑 Downloads 目录后，如果有通过 USB 调试连接的安卓手机，请执行 adb install -r 安装；如果没有 adb 或手机未连接，请把下载好的文件路径告诉我，我自己安装。
+```
 
 ***
 
@@ -357,6 +386,20 @@
 * **配置页**：数据源与权限状态、12 个内置模块 manifest 卡（id / 版本 / 类型 / 权限 / 输入输出 / 配置 / 局限 / origin）、展示面板预留、配置模板、操作手册链接、专业版说明均显示正常；停用「通知使用权 + MediaSession」变为已停用且切换 Tab 返回后保持；「上移」生效并持久化顺序；模板导出生成 `Download/简知/jianzhi_pro_template_20261224_192253.json`（version=1，12 个模块的 id/type/enabled/order）；「打开操作手册」经系统 ACTION_VIEW 选择器打开链接。
 * 本轮未覆盖：配置模板导入回读、清空数据与导出、后台音频 / 无障碍、跨天与长时间稳定性。
 
+### v0.2.2 USB 真机实测（2026-12-25，红米 K30 Pro / Android 12）
+
+> 完整记录与未覆盖项见 [docs/v0.2.2_测试摘要.md](./docs/v0.2.2_测试摘要.md) 与 [docs/v0.2.2_真机验收清单.md](./docs/v0.2.2_真机验收清单.md)。
+
+测试机为 Redmi K30 Pro（Android 12，MIUI 14 / V140），从 v0.2.0（versionCode 2）通过 USB 覆盖安装 v0.2.2 修复版（versionCode 4），旧数据保留：
+
+* **首页与排行**：统计卡（实测总计使用卡、后台音频卡）可展开应用排行，排行卡片整块可点；展开层不覆盖顶部栏与底部导航；完整排行按总时长降序；单应用详情字段顺序为图标/名称 → 前台时长 → 后台时长 → 总时长 → 占比分布（本应用前台/后台构成 + 占全部软件总时长）→ 24 小时分布；关闭按钮正常返回。
+* **可视化视图**：按钮与弹层标题为「可视化视图」；4 个 Tab 正常，默认时间线；占比页 3 个环形图上下排列（后台音频为 0 时显示空状态）；时间线、折线图、柱状图正常；「数据」底部弹层正常，关闭后仍停在原 Tab。
+* **厂商适配**：设置页显示「后台保活适配 · 查看引导」，正确识别「小米 · MIUI / HyperOS」；四项标准权限状态展示正常，「刷新状态」可用；「打开厂商后台设置」成功跳到 MIUI 自启动管理。
+* **BUG-001 服务重启回放**：强制停止简知 60 秒后重启，数据库补回期间 63.8 秒会话，首页统计从 9 分连续增加到 12 分，中间缺失时段未丢失。
+* **回归**：专业版开关、底部配置入口、关于页 v0.2.2 正常；全过程无崩溃日志。
+* **发现并修复的 Bug**：在排行展开层或单应用详情按系统返回键会直接退回桌面，且重开应用仍停留在原页面。已在 `e0a1a16` 为排行展开层增加 `BackHandler`（详情 → 排行 → 首页），重新构建并真机复测通过。
+* **本轮未覆盖**：荣耀 / vivo / OPPO / 华为 / 鸿蒙真机及 BUG-002 具体权限收回路径（目前仅 JVM 分支单测）；当天后台音频为 0，环形图 2 的应用选择器与 Top5 + 其他分支未触发；配置模板导入导出、导出 / 清空、暂停继续、实证对照本轮未复测。
+
 ## 六、技术栈与模块结构
 
 
@@ -423,7 +466,7 @@ core/
 APK 产物：`app/build/outputs/apk/debug/app-debug.apk`
 
 > v0.2.2 开发验证：`:core:engine:test`（EngineTest 13 个用例 + OemAdapterTest 4 个用例）与 `:app:assembleDebug` 均 BUILD SUCCESSFUL；
-> 目前没有荣耀 / vivo / OPPO / 华为真机，仅完成模拟 Build 分支单测与 Debug 构建，**真机验收尚未进行**，待完成后再补充验收记录。
+> 已在红米 K30 Pro（Android 12 / MIUI 14）完成 USB 真机实测并修复系统返回键问题；目前没有荣耀 / vivo / OPPO / 华为真机，这些厂商仅完成模拟 Build 分支单测，待补真机验收。
 
 ## 八、隐私与开源说明
 
@@ -458,10 +501,10 @@ APK 产物：`app/build/outputs/apk/debug/app-debug.apk`
 | -- | -- | -- |
 | v0.1.0 首轮 | P0/P1：可行性验证 + 简洁版骨架（权限引导、采集、存储、四卡片、24h 柱状、排行、实证对照、导出） | 已完成并真机实测（红米 K30 Pro） |
 | v0.2.1 | 30 天保留硬上限与升级清理、底部导航、专业版开关行为、独立配置页、模块管理骨架、配置模板导入导出、专业视图入口、实证对照对话框、排除名单图标网格、电池优化文案修复 | 开发完成（`:core:engine:test`、`:app:assembleDebug` 通过）；仅完成 USB 调试走查，正式真机验收待进行 |
-| v0.2.2 | 首页四卡片原地展开、统一应用排行与单应用详情、「可视化视图」（占比环形图 / 时间线 / 折线图 / 柱状图 / 数据底部弹层）、安卓多厂商后台保活与权限适配分支、服务重启缺失时段回放 | 开发完成（引擎单测 + Debug 构建通过）；模拟 Build 分支已验证，真机验收待进行 |
+| v0.2.2 | 首页四卡片原地展开、统一应用排行与单应用详情、「可视化视图」（占比环形图 / 时间线 / 折线图 / 柱状图 / 数据底部弹层）、安卓多厂商后台保活与权限适配分支、服务重启缺失时段回放 | 红米 K30 Pro（Android 12 / MIUI 14）USB 真机实测通过，修复系统返回键问题；已发布测试版；其他厂商待真机补测 |
 | v0.2.2 后续规划 | 标签 + 时间段模板 + L2 页面识别；AI 分析（摘要 JSON + 多厂商 API + 日报 / 周报 + 应用内反馈）；电脑端（REQ-003）、服务器同步（REQ-004）、后台软件活动（REQ-006）暂缓 | 规划中 |
 | v0.3+ 专业版 | 插件体系与本地模块包、Shizuku / root 数据源、第三方自动化 / 外部接口 | 规划中 |
-| 发布 | GitHub 测试版（Beta）+ 收集反馈迭代、正式版 + 赞助入口 | 待开始 |
+| 发布 | GitHub 测试版（Beta）+ 收集反馈迭代、正式版 + 赞助入口 | v0.2.2 测试版已发布，持续收集反馈 |
 
 ## 免责声明
 
