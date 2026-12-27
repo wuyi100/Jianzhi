@@ -13,16 +13,33 @@ import kotlin.coroutines.resume
 /** 本地 OCR：从「屏幕使用时间」截图里识别"X 小时 Y 分"的数字。只做识别，不上传。 */
 object Ocr {
     suspend fun ocrMinutes(context: Context, uri: Uri): Long? {
-        val bitmap = decode(context, uri) ?: return null
+        val bitmap = decode(context.applicationContext, uri) ?: return null
         val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        var processStarted = false
         val text = try {
             suspendCancellableCoroutine<String?> { cont ->
-                recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                    .addOnSuccessListener { cont.resume(it.text) }
-                    .addOnFailureListener { cont.resume(null) }
+                cont.invokeOnCancellation {
+                    runCatching { recognizer.close() }
+                }
+                try {
+                    val task = recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                    processStarted = true
+                    task.addOnSuccessListener { if (cont.isActive) cont.resume(it.text) }
+                        .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                        .addOnCanceledListener { if (cont.isActive) cont.resume(null) }
+                        .addOnCompleteListener {
+                            runCatching { recognizer.close() }
+                            if (!bitmap.isRecycled) bitmap.recycle()
+                        }
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resume(null)
+                }
             }
         } finally {
-            recognizer.close()
+            if (!processStarted) {
+                runCatching { recognizer.close() }
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
         }
         return text?.let { parseMinutes(it) }
     }

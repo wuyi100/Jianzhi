@@ -10,6 +10,8 @@ enum class EventType {
     SCREEN_NON_INTERACTIVE,
     KEYGUARD_SHOWN,
     KEYGUARD_HIDDEN,
+    DEVICE_SHUTDOWN,
+    DEVICE_STARTUP,
 }
 
 data class RawEvent(
@@ -135,7 +137,7 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
             EventType.SCREEN_INTERACTIVE -> {
                 st = st.copy(interactive = true)
                 if (!st.locked && st.screenSince == null) st = st.copy(screenSince = ts)
-                if (st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+                if (!st.locked && st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
             }
 
             EventType.SCREEN_NON_INTERACTIVE -> {
@@ -153,11 +155,41 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
             EventType.KEYGUARD_HIDDEN -> {
                 st = st.copy(locked = false)
                 if (st.interactive && st.screenSince == null) st = st.copy(screenSince = ts)
-                if (st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+                if (st.interactive && st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+            }
+
+            EventType.DEVICE_SHUTDOWN -> {
+                closeScreen()
+                closeFg()
+                st = TimelineState(interactive = false, locked = true)
+            }
+
+            EventType.DEVICE_STARTUP -> {
+                // 重启后默认处于锁屏待解锁态，等后续 SCREEN_INTERACTIVE / KEYGUARD_HIDDEN / ACTIVITY_RESUMED 恢复。
+                closeScreen()
+                closeFg()
+                st = TimelineState(interactive = false, locked = true)
             }
         }
         state = st
         return out
+    }
+
+    companion object {
+        /**
+         * 同一毫秒多事件的确定性因果排序：
+         * 先闭合/锁屏/关机，再唤醒/解锁，最后切前台，避免排序抖动造成假段或漏段。
+         */
+        fun eventPriority(type: EventType): Int = when (type) {
+            EventType.ACTIVITY_PAUSED -> 0
+            EventType.KEYGUARD_SHOWN -> 1
+            EventType.SCREEN_NON_INTERACTIVE -> 2
+            EventType.DEVICE_SHUTDOWN -> 3
+            EventType.DEVICE_STARTUP -> 4
+            EventType.SCREEN_INTERACTIVE -> 5
+            EventType.KEYGUARD_HIDDEN -> 6
+            EventType.ACTIVITY_RESUMED -> 7
+        }
     }
 
     /** 当前尚未闭合的时段（用于实时查询，不改变状态）。 */

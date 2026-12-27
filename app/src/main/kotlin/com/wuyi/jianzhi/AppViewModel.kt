@@ -26,9 +26,13 @@ import com.wuyi.jianzhi.util.ProConfigStore
 import com.wuyi.jianzhi.util.ProTemplate
 import com.wuyi.jianzhi.util.Updater
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,9 +99,10 @@ data class UiState(
     val isSingleDay: Boolean get() = rangeStart == rangeEnd
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = AppPrefs(app)
-    private val repo = JianzhiRepository(app)
+    private val repo = JianzhiRepository.getInstance(app)
     private val proStore = ProConfigStore(app)
     /** 仅 App 侧 UI 状态（不动 core 的 AppPrefs 文件） */
     private val uiPrefs = app.getSharedPreferences("jianzhi_ui_prefs", Context.MODE_PRIVATE)
@@ -109,7 +114,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState(proSettings = proStore.load()))
     val state: StateFlow<UiState> = _state
 
-    private var refreshJob: Job? = null
+    /** 由 UI ON_START / ON_STOP 驱动，退至后台后停止无意义刷新。 */
+    private val uiActive = MutableStateFlow(false)
+    /** 顺序合并刷新请求，防止慢查询（如 30 天）被 2 秒 emit 连续 cancel 导致 livelock。 */
+    private val pendingForceUsage = AtomicBoolean(false)
+    private val refreshRequests = MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     private data class Loaded(
         val summary: DaySummary?,
@@ -119,108 +131,167 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val systemUsage: SystemUsage,
         val tags: List<Tag>,
         val appTagLinks: Map<String, List<TagShare>>,
+        val proSettings: Map<String, ModuleSetting>,
+        val permissions: PermissionStatus,
+        val paused: Boolean,
+        val retentionDays: Int,
+        val extraExclusions: Set<String>,
+        val cancelledBuiltins: Set<String>,
+        val exclusionPickerSeen: Boolean,
+        val onboardingSeen: Boolean,
+        val proMode: Boolean,
     )
 
     init {
         viewModelScope.launch {
-            CollectorState.openSessions.collect { refresh() }
+            uiActive
+                .flatMapLatest { active -> if (active) CollectorState.openSessions else emptyFlow() }
+                .collect { refresh() }
+        }
+        viewModelScope.launch {
+            refreshRequests.collect {
+                performRefresh(pendingForceUsage.getAndSet(false))
+            }
         }
         refresh()
     }
 
+    /** 由 AppRoot LifecycleEventEffect 调用，控制前台实时订阅门控。 */
+    fun setUiActive(active: Boolean) {
+        val prev = uiActive.value
+        uiActive.value = active
+        if (active && !prev) {
+            refresh()
+        }
+    }
+
     /**
      * 刷新界面数据（当前选中的日期范围）。
-     * - summary/rawSummary 走 core 的统一范围查询；
-     * - 单日时才查询系统 UsageStats、手动系统数字与修正记录；
+     * - 单日复用 summaryPair，避免 rawSummary 与 summaryRange 重复扫表；
+     * - 仅单日查询系统 UsageStats、手动系统数字与修正记录；
+     * - proStore.load() 与 PermissionUtils.status() 全部放在 IO 线程；
      * - processor.aggregation 关闭时不生成汇总（首页显示不可用提示）；
      * - processor.retention 关闭时跳过自动清理。
      */
     fun refresh(forceUsage: Boolean = false) {
+        if (forceUsage) pendingForceUsage.set(true)
+        refreshRequests.tryEmit(Unit)
+    }
+
+    private suspend fun performRefresh(forceUsage: Boolean) {
         val app = getApplication<Application>()
-        refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            val snapshot = _state.value
-            val today = LocalDate.now()
-            var start = snapshot.rangeStart
-            var end = snapshot.rangeEnd
-            if (end.isAfter(today)) end = today
-            if (start.isAfter(end)) start = end
-            val singleDay = start == end
-            val open = if (end == today) CollectorState.openSessions.value else emptyList()
-            val excluded = prefs.excludedPackages().toSet()
+        val snapshot = _state.value
+        val today = LocalDate.now()
+        var start = snapshot.rangeStart
+        var end = snapshot.rangeEnd
+        if (end.isAfter(today)) end = today
+        if (start.isAfter(end)) start = end
+        val singleDay = start == end
+        val open = if (end == today) CollectorState.openSessions.value else emptyList()
+        val excluded = prefs.excludedPackages().toSet()
+        if (forceUsage) synchronized(usageCacheLock) { usageCache.remove(end) }
+
+        val result = withContext(Dispatchers.IO) {
             val settings = proStore.load()
             val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
             val retentionOn = ProTemplate.isEnabled(settings, "processor.retention")
-            if (forceUsage) synchronized(usageCacheLock) { usageCache.remove(end) }
 
-            val result = withContext(Dispatchers.IO) {
-                // 方案 §4：升级后立即按 30 天清理明细（不等 6 小时任务）。
-                // 每个进程只在首次刷新时执行一次；retention 模块关闭时跳过。
-                if (retentionOn && startupCleanupDone.compareAndSet(false, true)) {
-                    val ok = runCatching {
-                        val now = System.currentTimeMillis()
-                        repo.cleanup(now, prefs.retentionDays)
-                        prefs.lastCleanupAt = now
-                    }.isSuccess
-                    if (!ok) startupCleanupDone.set(false)
-                }
-                val rawSummary = if (singleDay) repo.summary(end, excluded, open, applyCorrections = false) else null
-                val summary = if (aggregationOn) {
+            // 方案 §4：升级后立即按 30 天清理明细（不等 6 小时任务）。
+            // 每个进程只在首次刷新时执行一次；retention 模块关闭时跳过。
+            if (retentionOn && startupCleanupDone.compareAndSet(false, true)) {
+                val ok = runCatching {
+                    val now = System.currentTimeMillis()
+                    repo.cleanup(now, prefs.retentionDays)
+                    prefs.lastCleanupAt = now
+                }.isSuccess
+                if (!ok) startupCleanupDone.set(false)
+            }
+
+            val rawSummary: DaySummary?
+            val summary: DaySummary?
+            val corrections: Map<String, CorrectionRecord>
+            if (singleDay) {
+                // 单日一次性扫描，同时拿到 raw / effective / corrections（省掉一半 SQLite 查询）。
+                val pair = repo.summaryPair(end, excluded, open)
+                rawSummary = pair.raw
+                summary = if (aggregationOn) pair.effective else null
+                corrections = pair.corrections
+            } else {
+                rawSummary = null
+                summary = if (aggregationOn) {
                     repo.summaryRange(start, end, excluded, if (end == today) open else emptyList())
                 } else {
                     null
                 }
-                val sys = if (singleDay) repo.systemMinutes(end) else null
-                val corrections = if (singleDay) repo.corrections(end) else emptyMap()
-                val tags = repo.tags()
-                val links = repo.appTagLinks()
-                val systemUsage = if (singleDay) {
-                    val cached = synchronized(usageCacheLock) { usageCache[end] }
-                    cached ?: UsageCalc.collect(
-                        app,
-                        end.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-                        end.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-                        excluded,
-                    ).also { synchronized(usageCacheLock) { usageCache[end] = it } }
-                } else {
-                    SystemUsage(0L, emptyMap())
-                }
-                Loaded(summary, rawSummary, sys, corrections, systemUsage, tags, links)
+                corrections = emptyMap()
             }
 
-            _state.update { old ->
-                // 用户已切换范围或刷新被新请求取代时丢弃旧结果，避免旧数据覆盖新范围。
-                if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd) {
-                    old
-                } else {
-                    val tagStats = result.summary?.let {
-                        TagAggregation.aggregate(it, result.tags, result.appTagLinks)
-                    } ?: emptyList()
-                    old.copy(
-                        rangeStart = start,
-                        rangeEnd = end,
-                        summary = result.summary,
-                        rawSummary = result.rawSummary,
-                        dayCorrections = result.corrections,
-                        systemMinutes = result.systemMinutes,
-                        usageStatsMs = result.systemUsage.totalForegroundMs,
-                        systemApps = result.systemUsage.apps,
-                        tags = result.tags,
-                        appTagLinks = result.appTagLinks,
-                        tagStats = tagStats,
-                        paused = prefs.paused,
-                        retentionDays = prefs.retentionDays,
-                        extraExclusions = prefs.extraExclusions,
-                        excludedPackages = excluded,
-                        cancelledBuiltins = prefs.cancelledBuiltins,
-                        exclusionPickerSeen = uiPrefs.getBoolean(KEY_PICKER_NOTICE_SEEN, false),
-                        permissions = PermissionUtils.status(app),
-                        onboardingSeen = prefs.onboardingSeen,
-                        serviceRunning = CollectorService.running,
-                        proMode = prefs.proMode,
-                        proSettings = settings,
-                    )
-                }
+            val sys = if (singleDay) repo.systemMinutes(end) else null
+            val tags = repo.tags()
+            val links = repo.appTagLinks()
+            val systemUsage = if (singleDay) {
+                val cached = synchronized(usageCacheLock) { usageCache[end] }
+                cached ?: UsageCalc.collect(
+                    app,
+                    end.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                    end.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                    excluded,
+                ).also { synchronized(usageCacheLock) { usageCache[end] = it } }
+            } else {
+                SystemUsage(0L, emptyMap())
+            }
+            Loaded(
+                summary = summary,
+                rawSummary = rawSummary,
+                systemMinutes = sys,
+                corrections = corrections,
+                systemUsage = systemUsage,
+                tags = tags,
+                appTagLinks = links,
+                proSettings = settings,
+                permissions = PermissionUtils.status(app),
+                paused = prefs.paused,
+                retentionDays = prefs.retentionDays,
+                extraExclusions = prefs.extraExclusions,
+                cancelledBuiltins = prefs.cancelledBuiltins,
+                exclusionPickerSeen = uiPrefs.getBoolean(KEY_PICKER_NOTICE_SEEN, false),
+                onboardingSeen = prefs.onboardingSeen,
+                proMode = prefs.proMode,
+            )
+        }
+
+        _state.update { old ->
+            // 用户已切换范围或刷新被新请求取代时丢弃旧结果，避免旧数据覆盖新范围。
+            if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd) {
+                old
+            } else {
+                val tagStats = result.summary?.let {
+                    TagAggregation.aggregate(it, result.tags, result.appTagLinks)
+                } ?: emptyList()
+                old.copy(
+                    rangeStart = start,
+                    rangeEnd = end,
+                    summary = result.summary,
+                    rawSummary = result.rawSummary,
+                    dayCorrections = result.corrections,
+                    systemMinutes = result.systemMinutes,
+                    usageStatsMs = result.systemUsage.totalForegroundMs,
+                    systemApps = result.systemUsage.apps,
+                    tags = result.tags,
+                    appTagLinks = result.appTagLinks,
+                    tagStats = tagStats,
+                    paused = result.paused,
+                    retentionDays = result.retentionDays,
+                    extraExclusions = result.extraExclusions,
+                    excludedPackages = excluded,
+                    cancelledBuiltins = result.cancelledBuiltins,
+                    exclusionPickerSeen = result.exclusionPickerSeen,
+                    permissions = result.permissions,
+                    onboardingSeen = result.onboardingSeen,
+                    serviceRunning = CollectorService.running,
+                    proMode = result.proMode,
+                    proSettings = result.proSettings,
+                )
             }
         }
     }
@@ -450,6 +521,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearAllData() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.clearAll() }
+            // 同步通知运行中的 CollectorService 丢弃未闭合段，避免清空后旧时段立即写回。
+            CollectorState.requestReset()
             synchronized(usageCacheLock) { usageCache.clear() }
             setMessage("已清空本机全部数据")
             refresh()
