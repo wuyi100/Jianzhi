@@ -23,7 +23,7 @@
 
 ### 下载与安装（当前最新：v0.3.1 测试版）
 
-> 默认下载即最新 v0.3.1 测试版（标签体系、AI 数据导出、专业模式三层折叠、关于页赞助收款码）；历史版本见 [Releases](https://github.com/wuyi100/Jianzhi/releases)。
+> 默认下载即最新 v0.3.1 测试版（标签体系、AI 数据导出、专业模式三层折叠、关于页赞助收款码）；当前 Release 的 APK 为 **arm64-v8a 单 ABI** 构建，适配绝大多数现代安卓手机；历史版本见 [Releases](https://github.com/wuyi100/Jianzhi/releases)。
 
 * GitHub 仓库：<https://github.com/wuyi100/Jianzhi>
 * Release 页面：<https://github.com/wuyi100/Jianzhi/releases/tag/v0.3.1>
