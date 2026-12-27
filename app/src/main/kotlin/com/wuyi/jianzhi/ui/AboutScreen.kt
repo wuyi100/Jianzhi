@@ -109,7 +109,7 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
                     SectionTitle("赞助")
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "如果简知对你有帮助，欢迎通过微信支持创作者。",
+                        "如果简知对你有帮助，欢迎通过微信支持创作者（工作号，消息不一定会查看）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -129,7 +129,7 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
 @Composable
 private fun SponsorDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    // 收款码图片资源名为 sponsor_wechat_qr；用户提供后放入 res/drawable 即可自动显示。
+    // 收款码图片资源名为 sponsor_wechat_qr（当前为 drawable/sponsor_wechat_qr.webp）；修改资源后自动显示。
     val qrResId = remember(context) {
         context.resources.getIdentifier("sponsor_wechat_qr", "drawable", context.packageName)
     }
@@ -191,6 +191,13 @@ private fun SponsorDialog(onDismiss: () -> Unit) {
                     Text(
                         "支持创作者",
                         style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "工作号（非日常号），消息不一定会查看",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                     )

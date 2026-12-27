@@ -7,7 +7,7 @@
 
 声明：下面的项目内容非开发者撰写，可能出现与实际情况不符的状况，请以实际为标准，具体功能经供参考（实际上是对AI幻觉没招了）。
 
-* 版本：v0.3.1（`versionName` 0.3.1，`versionCode` 6；对应方案 v0.3.1）；当前 GitHub Release 仍为 v0.2.2 测试版
+* 版本：v0.3.1（`versionName` 0.3.1，`versionCode` 6；对应方案 v0.3.1）；当前 GitHub Release 为 v0.3.1 测试版
 
 * 目标平台：Android 10+（minSdk 29，targetSdk 35），首发测试机「红米 K30 Pro」，优先适配小米 HyperOS
 
@@ -15,25 +15,25 @@
 
 * 文档：专业版操作手册 [docs/PRO_MANUAL.md](./docs/PRO_MANUAL.md)（[GitHub 在线版](https://github.com/wuyi100/Jianzhi/blob/main/docs/PRO_MANUAL.md)）、v0.2.2 真机验收清单 [docs/v0.2.2_真机验收清单.md](./docs/v0.2.2_真机验收清单.md)、v0.2.2 测试摘要 [docs/v0.2.2_测试摘要.md](./docs/v0.2.2_测试摘要.md)
 
-* 发布：[v0.2.2 测试版 Release](https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2)（v0.3.x 尚未发布独立 Release，当前为本地 Debug 构建真机走查）
+* 发布：[v0.3.1 测试版 Release](https://github.com/wuyi100/Jianzhi/releases/tag/v0.3.1)（v0.2.2 及以下保留为历史测试版）
 
 * 反馈：GitHub Issues
 
 * 许可证：[非商业源码许可 v1.0](./LICENSE)（可改须注明修改处，禁止未授权商用）
 
-### 下载与安装（当前已发布：v0.2.2 测试版）
+### 下载与安装（当前最新：v0.3.1 测试版）
 
-> 仓库 main 已更新到 v0.3.1（标签体系、AI 数据导出、专业模式三层折叠与赞助入口）；下面的 Release 下载链接仍指向 v0.2.2。v0.3.1 暂未发布 Release，需要通过源码本地构建 Debug APK 安装。
+> 默认下载即最新 v0.3.1 测试版（标签体系、AI 数据导出、专业模式三层折叠、关于页赞助收款码）；历史版本见 [Releases](https://github.com/wuyi100/Jianzhi/releases)。
 
 * GitHub 仓库：<https://github.com/wuyi100/Jianzhi>
-* Release 页面：<https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2>
-* APK 直链：<https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk>
+* Release 页面：<https://github.com/wuyi100/Jianzhi/releases/tag/v0.3.1>
+* APK 直链：<https://github.com/wuyi100/Jianzhi/releases/download/v0.3.1/Jianzhi-v0.3.1-debug.apk>
 
 **PowerShell 直接下载**
 
 ```powershell
-$apk = "$env:USERPROFILE\Downloads\Jianzhi-v0.2.2-debug.apk"
-Invoke-WebRequest -Uri "https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk" -OutFile $apk
+$apk = "$env:USERPROFILE\Downloads\Jianzhi-v0.3.1-debug.apk"
+Invoke-WebRequest -Uri "https://github.com/wuyi100/Jianzhi/releases/download/v0.3.1/Jianzhi-v0.3.1-debug.apk" -OutFile $apk
 # 已连接 USB 调试时可直接覆盖安装
 adb install -r $apk
 ```
@@ -45,10 +45,10 @@ adb install -r $apk
 把下面这段直接发给支持本地电脑或终端的 AI：
 
 ```text
-请帮我下载并安装简知 v0.2.2 测试版：
+请帮我下载并安装简知 v0.3.1 测试版：
 仓库：https://github.com/wuyi100/Jianzhi
-Release：https://github.com/wuyi100/Jianzhi/releases/tag/v0.2.2
-APK：https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2-debug.apk
+Release：https://github.com/wuyi100/Jianzhi/releases/tag/v0.3.1
+APK：https://github.com/wuyi100/Jianzhi/releases/download/v0.3.1/Jianzhi-v0.3.1-debug.apk
 下载到电脑 Downloads 目录后，如果有通过 USB 调试连接的安卓手机，请执行 adb install -r 安装；如果没有 adb 或手机未连接，请把下载好的文件路径告诉我，我自己安装。
 ```
 
@@ -253,7 +253,7 @@ APK：https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2
 
 ### 关于
 
-* 版本信息（v0.3.1）、隐私承诺、开源许可说明、GitHub 链接（仓库 / Issues / 检查更新）、**赞助入口**（可点击打开微信赞助弹窗，下方小字「支持创作者」；当前仓库未内置真实收款码图片，弹窗显示占位「微信收款码待补充」，不伪造二维码；纯本地展示、不联网、不接支付 SDK）
+* 版本信息（v0.3.1）、隐私承诺、开源许可说明、GitHub 链接（仓库 / Issues / 检查更新）、**赞助入口**（可点击打开微信赞助弹窗，内置创作者提供的真实微信赞赏收款码 `sponsor_wechat_qr.webp`，上方提示「使用微信扫一扫」，下方「支持创作者」与口径小字「工作号（非日常号），消息不一定会查看」；卡片副标题同步注明「工作号，消息不一定会查看」；纯本地展示、不联网、不接支付 SDK）
 
 ### 采集（后台 Service）
 
@@ -360,8 +360,8 @@ APK：https://github.com/wuyi100/Jianzhi/releases/download/v0.2.2/Jianzhi-v0.2.2
 * **配置页**：进入时三层默认折叠（数据源 3/3、处理层 5/5、展示层 7/7），展开后可见每个模块的作用小字说明；新增 `view.date_range`「时间范围」与 `view.tags`「标签」开关；关闭 `view.tags` 后首页「标签」按钮消失，重新开启恢复；关闭 `view.date_range` 后首页「时间范围」按钮消失（还剩「实证对照 / 标签」），重新开启后恢复三按钮；底部「专业版说明」已为 v0.3.1 内容，展示面板占位已删除。
 * **AI 数据导出**：设置页「导出 AI」区块与按钮常显；专业模式点击直接打开导出对话框（默认近 7 天 2026-12-21 ~ 2026-12-27、默认 JSON），实际导出 JSON、单独 CSV、JSON + CSV 三种格式成功，文件写入 `下载/简知/jianzhi_ai_<起>_<止>_<时间戳>.json/.csv`，`JSON + CSV` 两份文件同时间戳；核对导出 JSON：`meta / summary / hourly(24) / tags(4) / apps(30) / corrections` 齐全，标签时长合计 = 应用时长合计 = `summary.totalMs`；CSV 含表头 + 1 条 summary + 30 条 app，app 行合计与 summary 行一致，中文与 24 小时列正常。
 * **普通模式入口**：普通模式点「导出 AI」弹出「开启专业模式」确认框；点「开启并继续」后开启专业模式、打开导出对话框，底部同时出现约 1.5 秒软提醒「专业模式包含高级模块配置，操作不当可能影响应用正常使用，请谨慎对待」，约 2 秒后自动消失且不阻塞操作；之后专业模式保持开启。
-* **关于页**：版本显示 v0.3.1；底部「赞助」卡片可点击，弹窗显示「微信赞助 / 使用微信扫一扫 / 微信收款码待补充 / 支持创作者 / 关闭」占位（真实收款码图片尚未提供，不伪造）。
-* **本轮未覆盖**：导出对话框自定义日期选择器的交互、标签管理搜索框输入、清空全部数据后标签配置保留、跨天长时间采集；真实微信收款码图片待用户提供后替换资源并重新构建确认。
+* **关于页**：版本显示 v0.3.1；底部「赞助」卡片可点击，卡片文案注明「工作号，消息不一定会查看」；弹窗显示「微信赞助 / 使用微信扫一扫」、创作者提供的真实微信赞赏收款码、下方「支持创作者」与「工作号（非日常号），消息不一定会查看」及关闭按钮；真机确认收款码显示完整、无裁剪。
+* **本轮未覆盖**：导出对话框自定义日期选择器的交互、标签管理搜索框输入、清空全部数据后标签配置保留、跨天长时间采集。
 
 ## 六、技术栈与模块结构
 
@@ -471,9 +471,9 @@ APK 产物：`app/build/outputs/apk/debug/app-debug.apk`
 | v0.2.1 | 30 天保留硬上限与升级清理、底部导航、专业版开关行为、独立配置页、模块管理骨架、配置模板导入导出、专业视图入口、实证对照对话框、排除名单图标网格、电池优化文案修复 | 开发完成（`:core:engine:test`、`:app:assembleDebug` 通过）；仅完成 USB 调试走查，正式真机验收待进行 |
 | v0.2.2 | 首页四卡片原地展开、统一应用排行与单应用详情、「可视化视图」（占比环形图 / 时间线 / 折线图 / 柱状图 / 数据底部弹层）、安卓多厂商后台保活与权限适配分支、服务重启缺失时段回放 | 红米 K30 Pro（Android 12 / MIUI 14）USB 真机实测通过，修复系统返回键问题；已发布测试版；其他厂商待真机补测 |
 | v0.3.0 | 首页时间范围（今天 / 近 3 天 / 近 7 天 / 自定义 ≤30 天）、原「今天」改名「显示内容」、实证对照系统 UsageStats 自动读取与确认后系统修正（独立修正表，单日）、专业模式 13 个内置模块开关真实联动 + 展示层「总开关 + 子项开关」+ 数据源 / 处理层风险警告、删除「展示面板」占位 | 已开发（提交 `ba9a387`）；本次 v0.3.1 真机走查验收入安装和基础页面 |
-| v0.3.1 | 应用级标签体系（8 内置 + 默认映射 + 专业模式自定义标签文字能力 + 标签弹窗 / 应用标签管理）、AI 数据导出（设置页入口、普通模式确认开启专业模式 + 1.5 秒软提醒、JSON / CSV / JSON+CSV、修正后数值与修正摘要）、配置页三层折叠与模块说明、新增 `view.date_range` / `view.tags` 模块（共 15 个）、关于页赞助入口与收款码弹窗（真实图片待补充） | 开发完成、`:core:engine:test` 与 `:app:assembleDebug` 通过、红米 K30 Pro USB 真机走查通过；尚未发布独立 Release，真实微信收款码待用户提供 |
+| v0.3.1 | 应用级标签体系（8 内置 + 默认映射 + 专业模式自定义标签文字能力 + 标签弹窗 / 应用标签管理）、AI 数据导出（设置页入口、普通模式确认开启专业模式 + 1.5 秒软提醒、JSON / CSV / JSON+CSV、修正后数值与修正摘要）、配置页三层折叠与模块说明、新增 `view.date_range` / `view.tags` 模块（共 15 个）、关于页赞助入口与微信赞赏收款码弹窗（已内置真实收款码并标注工作号口径） | 开发完成、`:core:engine:test` 与 `:app:assembleDebug` 通过、红米 K30 Pro USB 真机走查通过（含赞助弹窗）；已发布 v0.3.1 测试版 Release |
 | 后续规划 | 时间段模板、页面自动识别、事后补标、退出询问、多标签比例编辑 UI、应用内直连模型 API / AI 日报周报；插件体系与本地模块包、Shizuku / root 数据源、第三方自动化 / 外部接口；电脑端（REQ-003）、服务器同步（REQ-004）、后台软件活动（REQ-006）暂缓 | 规划中 |
-| 发布 | GitHub 测试版（Beta）+ 收集反馈迭代、正式版 + 赞助入口 | v0.2.2 测试版已发布；v0.3.1 待发布 Release |
+| 发布 | GitHub 测试版（Beta）+ 收集反馈迭代、正式版 + 赞助入口 | v0.3.1 测试版已发布（最新）；v0.2.2 及以下保留为历史测试版 |
 
 ## 免责声明
 
