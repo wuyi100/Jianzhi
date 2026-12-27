@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -64,6 +65,10 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
     val store = remember { ProConfigStore(context) }
     var settings by remember { mutableStateOf(store.load()) }
     val scope = rememberCoroutineScope()
+    // v0.3.1：三层模块区域默认全部折叠，点层标题展开 / 收起。
+    var sourceExpanded by remember { mutableStateOf(false) }
+    var processorExpanded by remember { mutableStateOf(false) }
+    var viewExpanded by remember { mutableStateOf(false) }
 
     fun apply(next: Map<String, ModuleSetting>) {
         settings = next
@@ -109,7 +114,7 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             Column(Modifier.weight(1f)) {
                 Text("配置", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "专业版 · v0.3 模块联动（仅管理内置模块，不加载外部代码）",
+                    "专业版 · v0.3.1 模块联动（仅管理内置模块，不加载外部代码）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -170,25 +175,71 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             )
         }
 
-        // 2. 模块管理（v0.3 真实联动）
+        // 2. 模块管理（v0.3.1 真实联动 + 三层折叠）
         JianzhiCard {
             SectionTitle("模块管理")
             Spacer(Modifier.height(4.dp))
             Text(
-                "v0.3：模块开关真实联动。展示层模块支持「总开关 + 子项开关」；数据源/处理层模块会影响真实采集与处理，请谨慎操作。",
+                "v0.3.1：15 个内置模块开关真实联动；展示层支持「总开关 + 子项开关」，数据源/处理层会影响真实采集与处理，请谨慎操作。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                "展示内置模块的 manifest（id / name / version / type / requiredPermissions / inputs / outputs / configSchema / limitations / origin=builtin）。",
+                "三层区域默认收起，点层标题展开；每个模块名下方标注它负责做什么。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(4.dp))
             for (type in ModuleType.entries) {
-                if (type == ModuleType.SOURCE) {
-                    Spacer(Modifier.height(10.dp))
+                val expanded = when (type) {
+                    ModuleType.SOURCE -> sourceExpanded
+                    ModuleType.PROCESSOR -> processorExpanded
+                    ModuleType.VIEW -> viewExpanded
+                }
+                val ordered = ProTemplate.ordered(type, settings)
+                val active = ordered.count { settings[it.id]?.enabled == true }
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        when (type) {
+                            ModuleType.SOURCE -> sourceExpanded = !sourceExpanded
+                            ModuleType.PROCESSOR -> processorExpanded = !processorExpanded
+                            ModuleType.VIEW -> viewExpanded = !viewExpanded
+                        }
+                    },
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (expanded) "▾" else "▸",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "${type.label} · ${type.key}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "$active/${ordered.size} 启用 · ${if (expanded) "收起" else "展开"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (!expanded) continue
+
+                val showRiskWarning = (type == ModuleType.SOURCE) ||
+                    (type == ModuleType.PROCESSOR && !sourceExpanded)
+                if (showRiskWarning) {
+                    Spacer(Modifier.height(8.dp))
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -206,30 +257,14 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "警告：下面这 8 个数据源层与处理层模块涉及采集、聚合、对照、保留清理与厂商适配。非专业人士操作可能会导致应用无法正常使用或统计数据异常；如不确定，请保持默认开启。",
+                                "警告：数据源层与处理层共 8 个模块涉及采集、聚合、对照、保留清理与厂商适配。非专业人士操作可能会导致应用无法正常使用或统计数据异常；如不确定，请保持默认开启。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
                     }
                 }
-                val ordered = ProTemplate.ordered(type, settings)
-                val active = ordered.count { settings[it.id]?.enabled == true }
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "${type.label} · ${type.key}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        "$active/${ordered.size} 启用",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(8.dp))
                 ordered.forEachIndexed { index, manifest ->
                     val current = settings[manifest.id] ?: ModuleSetting(
                         enabled = true,
@@ -332,16 +367,19 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             SectionTitle("专业版说明")
             Spacer(Modifier.height(4.dp))
             Text(
-                "以下「当前可用」为 v0.3.0 实际已实现的能力；「规划中」不会在当前版本生效。",
+                "以下「当前可用」为 v0.3.1 实际已实现的能力；「规划中」不会在当前版本生效。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
             Text("当前可用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             listOf(
-                "模块管理：13 个内置模块开关 / 上移下移真实联动，本地持久化",
-                "展示层：view.cards / view.hourly_chart / view.ranking / view.comparison_dialog / view.pro_view 支持总开关 + 子项开关",
+                "模块管理：15 个内置模块开关 / 上移下移真实联动，本地持久化",
+                "三层折叠：数据源层 / 处理层 / 展示层默认收起，点标题展开；每个模块有作用说明小字",
+                "展示层：view.cards / view.hourly_chart / view.ranking / view.comparison_dialog / view.pro_view / view.date_range / view.tags 支持总开关 + 子项开关",
                 "数据源/处理层：8 个模块开关影响真实采集、聚合、对照、保留清理与厂商适配（带风险警告）",
+                "标签体系：应用级 8 类内置标签 + 专业模式自定义标签（基础文字）；常见 App 默认映射，首页标签弹窗",
+                "AI 数据导出：设置页「导出 AI」，默认近 7 天 JSON，可选 CSV / JSON + CSV（专业模式专属，普通模式入口点击后引导开启）",
                 "配置模板：本地 JSON 导出 / 导入（下载/简知）",
                 "数据源与权限状态查看（只读）",
                 "专业版操作手册链接",
@@ -355,8 +393,8 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
                 "Shizuku / root 数据源",
                 "第三方插件与本地模块包",
                 "第三方自动化 / 外部接口（Tasker / Webhook / 本地 API）",
-                "标签体系、页面识别",
-                "AI 日报 / 周报",
+                "页面识别、时间段模板、事后补标、退出时询问",
+                "应用内 AI 日报 / 周报（当前版本只提供外部 AI 导出接口）",
                 "配置模板分享、配置模板纳入展示层子项开关",
             ).forEach { line ->
                 Text(
@@ -441,6 +479,11 @@ private fun ModuleItem(
                         manifest.name,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        manifest.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
                         "${manifest.id} · v${manifest.version}",
@@ -528,3 +571,4 @@ private fun ManifestLine(label: String, value: String) {
         modifier = Modifier.padding(top = 2.dp),
     )
 }
+

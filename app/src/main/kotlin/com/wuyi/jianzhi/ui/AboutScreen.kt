@@ -3,29 +3,50 @@ package com.wuyi.jianzhi.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.wuyi.jianzhi.AppViewModel
 import com.wuyi.jianzhi.UiState
 
 @Composable
 fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    var showSponsor by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -36,7 +57,7 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
         JianzhiCard {
             Text("简知", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Text(
-                "v0.3.0 · 本地使用时长记录",
+                "v0.3.1 · 本地使用时长记录",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -81,14 +102,105 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
             state.updateMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
 
-        JianzhiCard {
-            SectionTitle("赞助")
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "后续在关于页与日报底部提供赞助入口（占位）。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        // v0.3.1：赞助占位卡改为可点击入口，点击弹出微信收款码窗口。
+        JianzhiCard(modifier = Modifier.clickable { showSponsor = true }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    SectionTitle("赞助")
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "如果简知对你有帮助，欢迎通过微信支持创作者。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text("›", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+    }
+
+    if (showSponsor) {
+        SponsorDialog(onDismiss = { showSponsor = false })
+    }
+}
+
+@Composable
+private fun SponsorDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    // 收款码图片资源名为 sponsor_wechat_qr；用户提供后放入 res/drawable 即可自动显示。
+    val qrResId = remember(context) {
+        context.resources.getIdentifier("sponsor_wechat_qr", "drawable", context.packageName)
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 32.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 3.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(20.dp),
+                ) {
+                    Text(
+                        "微信赞助",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "使用微信扫一扫",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    if (qrResId != 0) {
+                        Image(
+                            painter = painterResource(qrResId),
+                            contentDescription = "微信收款码",
+                            modifier = Modifier
+                                .size(260.dp)
+                                .clip(RoundedCornerShape(16.dp)),
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(260.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "微信收款码待补充",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "支持创作者",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("关闭") }
+                }
+            }
         }
     }
 }

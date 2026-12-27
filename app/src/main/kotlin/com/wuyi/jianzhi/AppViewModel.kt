@@ -11,10 +11,15 @@ import com.wuyi.jianzhi.core.collect.PermissionStatus
 import com.wuyi.jianzhi.core.collect.PermissionUtils
 import com.wuyi.jianzhi.core.collect.SystemUsage
 import com.wuyi.jianzhi.core.collect.UsageCalc
+import com.wuyi.jianzhi.core.data.AiExportFormat
 import com.wuyi.jianzhi.core.data.AppPrefs
 import com.wuyi.jianzhi.core.data.JianzhiRepository
 import com.wuyi.jianzhi.core.engine.CorrectionRecord
 import com.wuyi.jianzhi.core.engine.DaySummary
+import com.wuyi.jianzhi.core.engine.Tag
+import com.wuyi.jianzhi.core.engine.TagAggregation
+import com.wuyi.jianzhi.core.engine.TagShare
+import com.wuyi.jianzhi.core.engine.TagStat
 import com.wuyi.jianzhi.util.ModuleSetting
 import com.wuyi.jianzhi.util.Ocr
 import com.wuyi.jianzhi.util.ProConfigStore
@@ -64,6 +69,12 @@ data class UiState(
     val extraExclusions: Set<String> = emptySet(),
     /** 当前生效的排除集合（内置 - 用户取消的内置 + 自定义） */
     val excludedPackages: Set<String> = emptySet(),
+    /** v0.3.1 标签定义（8 内置 + 自定义） */
+    val tags: List<Tag> = emptyList(),
+    /** v0.3.1 App 用户标签映射；未出现的走默认映射/未分类 */
+    val appTagLinks: Map<String, List<TagShare>> = emptyMap(),
+    /** 当前时间范围按标签汇总（前台 + 后台音频） */
+    val tagStats: List<TagStat> = emptyList(),
     /** 被用户取消的内置排除项（设置页可恢复） */
     val cancelledBuiltins: Set<String> = emptySet(),
     /** 排除名单选择器首次说明是否已展示 */
@@ -106,6 +117,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val systemMinutes: Long?,
         val corrections: Map<String, CorrectionRecord>,
         val systemUsage: SystemUsage,
+        val tags: List<Tag>,
+        val appTagLinks: Map<String, List<TagShare>>,
     )
 
     init {
@@ -159,6 +172,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val sys = if (singleDay) repo.systemMinutes(end) else null
                 val corrections = if (singleDay) repo.corrections(end) else emptyMap()
+                val tags = repo.tags()
+                val links = repo.appTagLinks()
                 val systemUsage = if (singleDay) {
                     val cached = synchronized(usageCacheLock) { usageCache[end] }
                     cached ?: UsageCalc.collect(
@@ -170,7 +185,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     SystemUsage(0L, emptyMap())
                 }
-                Loaded(summary, rawSummary, sys, corrections, systemUsage)
+                Loaded(summary, rawSummary, sys, corrections, systemUsage, tags, links)
             }
 
             _state.update { old ->
@@ -178,6 +193,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd) {
                     old
                 } else {
+                    val tagStats = result.summary?.let {
+                        TagAggregation.aggregate(it, result.tags, result.appTagLinks)
+                    } ?: emptyList()
                     old.copy(
                         rangeStart = start,
                         rangeEnd = end,
@@ -187,6 +205,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         systemMinutes = result.systemMinutes,
                         usageStatsMs = result.systemUsage.totalForegroundMs,
                         systemApps = result.systemUsage.apps,
+                        tags = result.tags,
+                        appTagLinks = result.appTagLinks,
+                        tagStats = tagStats,
                         paused = prefs.paused,
                         retentionDays = prefs.retentionDays,
                         extraExclusions = prefs.extraExclusions,
@@ -442,6 +463,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val excluded = prefs.excludedPackages().toSet()
                     val open = CollectorState.openSessions.value
                     if (format == "JSON") repo.exportJson(7, excluded, open) else repo.exportCsv(7, excluded, open)
+                }.getOrElse { "导出失败：${it.message}" }
+            }
+            setMessage(msg)
+        }
+    }
+
+    // ---------- v0.3.1 标签体系 ----------
+
+    /** 修改某个 App 的标签；只更新标签映射，历史统计按当前映射实时汇总。 */
+    fun setAppTag(pkg: String, tagId: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { repo.setAppTag(pkg, tagId) }
+            if (result.isFailure) {
+                setMessage(result.exceptionOrNull()?.message ?: "修改标签失败")
+            } else {
+                reloadTagsOnly()
+            }
+        }
+    }
+
+    fun addCustomTag(name: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { repo.addCustomTag(name) }
+            if (result.isFailure) {
+                setMessage(result.exceptionOrNull()?.message ?: "新建标签失败")
+            } else {
+                reloadTagsOnly()
+            }
+        }
+    }
+
+    fun renameCustomTag(id: String, name: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { repo.renameCustomTag(id, name) }
+            if (result.isFailure) {
+                setMessage(result.exceptionOrNull()?.message ?: "改名失败")
+            } else {
+                reloadTagsOnly()
+            }
+        }
+    }
+
+    fun deleteCustomTag(id: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { repo.deleteCustomTag(id) }
+            if (result.isFailure) {
+                setMessage(result.exceptionOrNull()?.message ?: "删除标签失败")
+            } else {
+                reloadTagsOnly()
+            }
+        }
+    }
+
+    /** 标签变更后只重读标签映射，并复用当前 summary 重算 tagStats，不重新查用量。 */
+    private fun reloadTagsOnly() {
+        viewModelScope.launch {
+            val data = withContext(Dispatchers.IO) {
+                val tags = repo.tags()
+                val links = repo.appTagLinks()
+                tags to links
+            }
+            _state.update { old ->
+                val stats = old.summary?.let { s ->
+                    TagAggregation.aggregate(s, data.first, data.second)
+                } ?: emptyList()
+                old.copy(tags = data.first, appTagLinks = data.second, tagStats = stats)
+            }
+        }
+    }
+
+    /** v0.3.1 AI 导出：按指定范围与格式生成 JSON / CSV 聚合摘要。 */
+    fun exportAi(startInclusive: LocalDate, endInclusive: LocalDate, format: AiExportFormat) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                runCatching {
+                    val excluded = prefs.excludedPackages().toSet()
+                    val open = CollectorState.openSessions.value
+                    repo.exportAi(startInclusive, endInclusive, format, excluded, open)
                 }.getOrElse { "导出失败：${it.message}" }
             }
             setMessage(msg)

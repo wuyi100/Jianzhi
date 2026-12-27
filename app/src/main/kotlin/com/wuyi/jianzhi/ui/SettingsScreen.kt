@@ -24,6 +24,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,6 +42,7 @@ import com.wuyi.jianzhi.core.collect.oem.DeviceIdentityReader
 import com.wuyi.jianzhi.core.engine.DefaultExclusions
 import com.wuyi.jianzhi.core.engine.oem.OemAdapterRegistry
 import com.wuyi.jianzhi.util.ProTemplate
+import kotlinx.coroutines.delay
 
 @Composable
 fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
@@ -48,6 +51,16 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
     var showClear by rememberSaveable { mutableStateOf(false) }
     var showPicker by rememberSaveable { mutableStateOf(false) }
     var showOemGuide by rememberSaveable { mutableStateOf(false) }
+    // v0.3.1 AI 导出：普通模式点击先确认开启专业模式；仅该入口触发一次 1.5 秒软提醒。
+    var showAiExport by rememberSaveable { mutableStateOf(false) }
+    var showProConfirm by rememberSaveable { mutableStateOf(false) }
+    var softNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(softNotice) {
+        if (softNotice) {
+            delay(1500)
+            softNotice = false
+        }
+    }
     val oemGuide = OemAdapterRegistry.adapterFor(DeviceIdentityReader.read()).guide()
     // v0.3.0 REQ-009：processor.oem_adaptation 关闭时停用厂商后台适配入口。
     val oemEnabled = ProTemplate.isEnabled(state.proSettings, "processor.oem_adaptation")
@@ -170,7 +183,21 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                 OutlinedButton(onClick = { vm.export("CSV") }) { Text("导出 CSV") }
                 OutlinedButton(onClick = { vm.export("JSON") }) { Text("导出 JSON") }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
+            Text("导出 AI", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "把当前范围的聚合摘要导出给外部 AI 分析（应用不连接大模型）。默认近 7 天 JSON，可选 CSV / JSON + CSV；只含时长与标签统计及系统修正摘要，不含设备型号、系统账户、原始事件等信息。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(
+                onClick = {
+                    if (state.proMode) showAiExport = true else showProConfirm = true
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("导出 AI") }
+            Spacer(Modifier.height(12.dp))
             Text("清空数据", style = MaterialTheme.typography.titleSmall)
             Text(
                 "删除本机全部原始事件、已闭合记录、系统修正记录和系统数字，不可恢复。",
@@ -278,4 +305,33 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
             onRefresh = { vm.refresh() },
         )
     }
+
+    if (showProConfirm) {
+        AlertDialog(
+            onDismissRequest = { showProConfirm = false },
+            title = { Text("开启专业模式") },
+            text = { Text("AI 数据导出属于专业模式功能。开启后将进入导出设置。") },
+            confirmButton = {
+                Button(onClick = {
+                    showProConfirm = false
+                    vm.setProMode(true)
+                    showAiExport = true
+                    // 仅通过「导出 AI」入口从普通模式首次开启专业模式时触发一次软提醒。
+                    softNotice = true
+                }) { Text("开启并继续") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showProConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showAiExport) {
+        AiExportDialog(
+            vm = vm,
+            onDismiss = { showAiExport = false },
+            showSoftNotice = softNotice,
+        )
+    }
 }
+

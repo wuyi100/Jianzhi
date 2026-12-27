@@ -177,6 +177,7 @@ fun AppUsageRow(
     ms: Long,
     maxMs: Long,
     kindLabel: String? = null,
+    durationText: String? = null,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
 ) {
@@ -232,7 +233,7 @@ fun AppUsageRow(
             )
         }
         Spacer(Modifier.width(8.dp))
-        Text(TimeFormat.duration(ms), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(durationText ?: TimeFormat.duration(ms), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

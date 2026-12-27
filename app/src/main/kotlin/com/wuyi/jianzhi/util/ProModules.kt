@@ -23,6 +23,8 @@ data class ModuleChild(val id: String, val label: String)
 data class ModuleManifest(
     val id: String,
     val name: String,
+    /** v0.3.1：配置页模块名旁的一行小字说明（这个模块干什么的）。 */
+    val description: String,
     val version: String,
     val type: ModuleType,
     val requiredPermissions: List<String>,
@@ -46,6 +48,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "source.usage_stats",
             name = "系统 UsageStats",
+            description = "采集系统应用切换 / 亮灭屏 / 锁屏事件，算出前台与屏幕在线时长。",
             version = VERSION,
             type = ModuleType.SOURCE,
             requiredPermissions = listOf("使用情况访问（UsageStatsManager）"),
@@ -57,6 +60,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "source.media_session",
             name = "通知使用权 + MediaSession",
+            description = "读取媒体播放状态，补充后台音频时长。",
             version = VERSION,
             type = ModuleType.SOURCE,
             requiredPermissions = listOf("通知使用权（NotificationListenerService）"),
@@ -68,6 +72,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "source.accessibility_placeholder",
             name = "无障碍（占位）",
+            description = "页面识别占位；只记录窗口包名/类名在内存，不读页面文字。",
             version = VERSION,
             type = ModuleType.SOURCE,
             requiredPermissions = listOf("无障碍服务（可选）"),
@@ -80,6 +85,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "processor.timeline",
             name = "时间线状态机",
+            description = "把原始事件整理成前台 / 后台 / 亮灭屏的连续时间段。",
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -91,6 +97,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "processor.aggregation",
             name = "聚合",
+            description = "把时间段汇总成首页卡片、排行、小时分布所需的统计结果。",
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -102,6 +109,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "processor.comparison",
             name = "对照",
+            description = "把简知实测与系统 UsageStats / 屏幕使用时间做对照，可确认修正。",
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -113,6 +121,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "processor.retention",
             name = "保留清理",
+            description = "把超期明细压缩成长期小时聚合，再按 30 天上限清理原始记录。",
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -124,6 +133,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "processor.oem_adaptation",
             name = "厂商后台适配",
+            description = "按手机品牌给出后台保活引导入口，并恢复后台缺失时段。",
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -141,6 +151,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "view.cards",
             name = "四卡片（概览）",
+            description = "首页四张概览卡片：总计使用、屏幕在线、前台应用、后台音频。",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -158,6 +169,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "view.hourly_chart",
             name = "24 小时图",
+            description = "首页 24 小时使用分布柱状图，按本地小时统计。",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -170,6 +182,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "view.ranking",
             name = "排行",
+            description = "首页应用使用排行卡片与完整排行列表（前台 + 后台音频）。",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -182,6 +195,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "view.comparison_dialog",
             name = "实证对照",
+            description = "首页实证对照入口，打开与系统数字对照和修正的对话框。",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -194,6 +208,7 @@ object BuiltinModules {
         ModuleManifest(
             id = "view.pro_view",
             name = "可视化视图",
+            description = "首页可视化视图入口，展示占比 / 时间线 / 折线图 / 柱状图。",
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
@@ -209,6 +224,32 @@ object BuiltinModules {
             configSchema = CONFIG_SCHEMA,
             limitations = listOf("简洁版与专业版均可用，不依赖专业版入口", "关闭后隐藏首页可视化视图入口", "保留旧模块 id 以兼容既有配置模板"),
             children = listOf(ModuleChild("pro_view", "可视化视图入口")),
+        ),
+        ModuleManifest(
+            id = "view.date_range",
+            name = "时间范围",
+            description = "首页「时间范围」按钮与日期范围选择入口（今天 / 近 3 天 / 近 7 天 / 自定义）。",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("用户选择的起止日期"),
+            outputs = listOf("首页时间范围按钮与日期范围弹窗"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("关闭后隐藏首页时间范围按钮", "不影响底层日期查询与 AI 导出自己的时间范围选择"),
+            children = listOf(ModuleChild("date_range", "时间范围按钮")),
+        ),
+        ModuleManifest(
+            id = "view.tags",
+            name = "标签",
+            description = "首页「标签」入口与标签弹窗：按当前范围展示标签分布和应用统计。",
+            version = VERSION,
+            type = ModuleType.VIEW,
+            requiredPermissions = listOf(NO_PERMISSION),
+            inputs = listOf("DaySummary.appSummaries", "标签映射（app_tag_links + 默认映射）"),
+            outputs = listOf("首页标签按钮与标签弹窗"),
+            configSchema = CONFIG_SCHEMA,
+            limitations = listOf("关闭后隐藏首页标签按钮并收起标签弹窗", "不影响底层标签数据与 AI 导出中的标签字段"),
+            children = listOf(ModuleChild("tag_button", "标签入口与弹窗")),
         ),
     )
 
@@ -467,3 +508,6 @@ object ProTemplate {
         return d.toInt()
     }
 }
+
+
+

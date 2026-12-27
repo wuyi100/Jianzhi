@@ -7,6 +7,11 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.os.Environment
 import android.provider.MediaStore
 import com.wuyi.jianzhi.core.engine.Aggregation
+import com.wuyi.jianzhi.core.engine.AiExportApp
+import com.wuyi.jianzhi.core.engine.AiExportCorrection
+import com.wuyi.jianzhi.core.engine.AiExportCsv
+import com.wuyi.jianzhi.core.engine.AiExportPayload
+import com.wuyi.jianzhi.core.engine.BuiltinTags
 import com.wuyi.jianzhi.core.engine.CorrectionRecord
 import com.wuyi.jianzhi.core.engine.DaySummary
 import com.wuyi.jianzhi.core.engine.EventType
@@ -14,17 +19,32 @@ import com.wuyi.jianzhi.core.engine.RawEvent
 import com.wuyi.jianzhi.core.engine.Retention
 import com.wuyi.jianzhi.core.engine.Session
 import com.wuyi.jianzhi.core.engine.SessionKind
+import com.wuyi.jianzhi.core.engine.Tag
+import com.wuyi.jianzhi.core.engine.TagAggregation
+import com.wuyi.jianzhi.core.engine.TagResolver
+import com.wuyi.jianzhi.core.engine.TagShare
 import com.wuyi.jianzhi.core.engine.TimeFormat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
-class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 3) {
+/** v0.3.1 AI 导出格式（默认 JSON；可选 CSV / 两份）。 */
+enum class AiExportFormat(val label: String) {
+    JSON("JSON"),
+    CSV("CSV"),
+    BOTH("JSON + CSV"),
+}
+
+class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -61,11 +81,21 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         )
         db.execSQL(CREATE_SESSION_AGG)
         db.execSQL(CREATE_CORRECTIONS)
+        db.execSQL(CREATE_TAGS)
+        db.execSQL(CREATE_APP_TAG_LINKS)
+        db.execSQL(CREATE_APP_TAG_INDEX)
+        seedBuiltinTags(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) db.execSQL(CREATE_SESSION_AGG)
         if (oldVersion < 3) db.execSQL(CREATE_CORRECTIONS)
+        if (oldVersion < 4) {
+            db.execSQL(CREATE_TAGS)
+            db.execSQL(CREATE_APP_TAG_LINKS)
+            db.execSQL(CREATE_APP_TAG_INDEX)
+            seedBuiltinTags(db)
+        }
     }
 
     companion object {
@@ -85,6 +115,38 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
                 "original_ms INTEGER NOT NULL, " +
                 "confirmed_at INTEGER NOT NULL, " +
                 "PRIMARY KEY(day, pkg))"
+
+        const val CREATE_TAGS =
+            "CREATE TABLE IF NOT EXISTS tags(" +
+                "id TEXT PRIMARY KEY, " +
+                "name TEXT NOT NULL, " +
+                "builtin INTEGER NOT NULL DEFAULT 0, " +
+                "sort_order INTEGER NOT NULL DEFAULT 0, " +
+                "created_at INTEGER NOT NULL)"
+
+        const val CREATE_APP_TAG_LINKS =
+            "CREATE TABLE IF NOT EXISTS app_tag_links(" +
+                "pkg TEXT NOT NULL, " +
+                "tag_id TEXT NOT NULL, " +
+                "weight REAL NOT NULL DEFAULT 1.0, " +
+                "PRIMARY KEY(pkg, tag_id))"
+
+        const val CREATE_APP_TAG_INDEX =
+            "CREATE INDEX IF NOT EXISTS idx_app_tag_links_tag ON app_tag_links(tag_id)"
+
+        /** 内置 8 类标签种子；onCreate 与 v3→v4 迁移共用。 */
+        fun seedBuiltinTags(db: SQLiteDatabase) {
+            for (t in BuiltinTags.ALL) {
+                val cv = ContentValues().apply {
+                    put("id", t.id)
+                    put("name", t.name)
+                    put("builtin", 1)
+                    put("sort_order", t.sortOrder)
+                    put("created_at", 0L)
+                }
+                db.insertWithOnConflict("tags", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+        }
     }
 }
 
@@ -200,6 +262,7 @@ class JianzhiRepository(context: Context) {
         endInclusive: LocalDate,
         excluded: Set<String>,
         open: List<Session> = emptyList(),
+        applyCorrections: Boolean = true,
     ): DaySummary {
         val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
         val days = buildList {
@@ -210,7 +273,7 @@ class JianzhiRepository(context: Context) {
             }
         }
         val list = days.map { d ->
-            summary(d, excluded, open, applyCorrections = true)
+            summary(d, excluded, open, applyCorrections = applyCorrections)
         }
         return if (list.size == 1) list[0] else Aggregation.merge(list)!!
     }
@@ -254,6 +317,166 @@ class JianzhiRepository(context: Context) {
 
     fun clearCorrections(day: LocalDate) = synchronized(lock) {
         helper.writableDatabase.delete("corrections", "day = ?", arrayOf(day.toString()))
+    }
+
+    /** v0.3.1 AI 导出：读取范围（含首尾）内每天的修正记录；无记录的日期不放进结果。 */
+    fun correctionsRange(
+        startInclusive: LocalDate,
+        endInclusive: LocalDate,
+    ): Map<LocalDate, Map<String, CorrectionRecord>> = synchronized(lock) {
+        val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
+        val out = LinkedHashMap<LocalDate, Map<String, CorrectionRecord>>()
+        var d = startInclusive
+        while (!d.isAfter(end)) {
+            val recs = corrections(d)
+            if (recs.isNotEmpty()) out[d] = recs
+            d = d.plusDays(1)
+        }
+        out
+    }
+
+    // ---------- v0.3.1 标签体系（app 级单标签，底层按多标签权重预留） ----------
+
+    /** 全部标签：内置在前（按 sort_order），自定义按创建时间追加。 */
+    fun tags(): List<Tag> = synchronized(lock) {
+        val out = ArrayList<Tag>()
+        helper.readableDatabase.rawQuery(
+            "SELECT id, name, builtin, sort_order FROM tags " +
+                "ORDER BY builtin DESC, sort_order ASC, created_at ASC, id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += Tag(
+                    id = c.getString(0),
+                    name = c.getString(1),
+                    builtin = c.getInt(2) != 0,
+                    sortOrder = c.getInt(3),
+                )
+            }
+        }
+        out
+    }
+
+    /** App 的用户手动标签映射（未出现在表里的 App 走内置默认 / 未分类）。 */
+    fun appTagLinks(): Map<String, List<TagShare>> = synchronized(lock) {
+        val out = HashMap<String, MutableList<TagShare>>()
+        helper.readableDatabase.rawQuery(
+            "SELECT pkg, tag_id, weight FROM app_tag_links ORDER BY pkg ASC, tag_id ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val pkg = c.getString(0)
+                val tagId = c.getString(1)
+                val w = c.getFloat(2)
+                if (pkg.isNotBlank() && tagId.isNotBlank() && w > 0f) {
+                    out.getOrPut(pkg) { ArrayList() } += TagShare(tagId, w)
+                }
+            }
+        }
+        out
+    }
+
+    /** 首版单标签写入：覆盖该 App 的旧映射，写入 weight = 1.0。 */
+    fun setAppTag(pkg: String, tagId: String): Result<Unit> = synchronized(lock) {
+        if (pkg.isBlank()) return@synchronized Result.failure(IllegalArgumentException("包名不能为空"))
+        if (tags().none { it.id == tagId }) return@synchronized Result.failure(IllegalArgumentException("标签不存在"))
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("app_tag_links", "pkg = ?", arrayOf(pkg))
+            val cv = ContentValues().apply {
+                put("pkg", pkg)
+                put("tag_id", tagId)
+                put("weight", 1.0f)
+            }
+            db.insertWithOnConflict("app_tag_links", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } catch (e: Exception) {
+            return@synchronized Result.failure(e)
+        } finally {
+            db.endTransaction()
+        }
+        Result.success(Unit)
+    }
+
+    /** 专业模式：新建自定义标签（仅基础文字名称）。 */
+    fun addCustomTag(rawName: String): Result<Tag> = synchronized(lock) {
+        val name = rawName.trim()
+        val err = validateTagName(name, excludeId = null)
+        if (err != null) return@synchronized Result.failure(IllegalArgumentException(err))
+        val now = System.currentTimeMillis()
+        val all = tags()
+        val nextSort = (all.maxOfOrNull { it.sortOrder } ?: -1) + 1
+        val id = "custom_${now}_${UUID.randomUUID().toString().take(8)}"
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply {
+            put("id", id)
+            put("name", name)
+            put("builtin", 0)
+            put("sort_order", nextSort)
+            put("created_at", now)
+        }
+        val row = db.insertWithOnConflict("tags", null, cv, SQLiteDatabase.CONFLICT_ABORT)
+        if (row == -1L) Result.failure(IllegalStateException("新建标签失败"))
+        else Result.success(Tag(id, name, false, nextSort))
+    }
+
+    /** 专业模式：自定义标签改名；内置标签不可改名。 */
+    fun renameCustomTag(id: String, rawName: String): Result<Tag> = synchronized(lock) {
+        val name = rawName.trim()
+        val existing = tags().firstOrNull { it.id == id }
+            ?: return@synchronized Result.failure(IllegalArgumentException("标签不存在"))
+        if (existing.builtin) return@synchronized Result.failure(IllegalArgumentException("内置标签不可改名"))
+        val err = validateTagName(name, excludeId = id)
+        if (err != null) return@synchronized Result.failure(IllegalArgumentException(err))
+        val db = helper.writableDatabase
+        val cv = ContentValues().apply { put("name", name) }
+        val rows = db.update("tags", cv, "id = ? AND builtin = 0", arrayOf(id))
+        if (rows <= 0) Result.failure(IllegalStateException("改名失败"))
+        else Result.success(existing.copy(name = name))
+    }
+
+    /** 专业模式：删除自定义标签；对应 App 事务内回退到「未分类」。内置不可删除。 */
+    fun deleteCustomTag(id: String): Result<Unit> = synchronized(lock) {
+        val existing = tags().firstOrNull { it.id == id }
+            ?: return@synchronized Result.failure(IllegalArgumentException("标签不存在"))
+        if (existing.builtin) return@synchronized Result.failure(IllegalArgumentException("内置标签不可删除"))
+        val uncategorized = tags().firstOrNull { it.id == BuiltinTags.UNCATEGORIZED }?.id
+            ?: BuiltinTags.UNCATEGORIZED
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            val pkgs = ArrayList<String>()
+            db.rawQuery("SELECT DISTINCT pkg FROM app_tag_links WHERE tag_id = ?", arrayOf(id)).use { c ->
+                while (c.moveToNext()) pkgs += c.getString(0)
+            }
+            for (pkg in pkgs) {
+                db.delete("app_tag_links", "pkg = ?", arrayOf(pkg))
+                val cv = ContentValues().apply {
+                    put("pkg", pkg)
+                    put("tag_id", uncategorized)
+                    put("weight", 1.0f)
+                }
+                db.insertWithOnConflict("app_tag_links", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.delete("tags", "id = ? AND builtin = 0", arrayOf(id))
+            db.setTransactionSuccessful()
+        } catch (e: Exception) {
+            return@synchronized Result.failure(e)
+        } finally {
+            db.endTransaction()
+        }
+        Result.success(Unit)
+    }
+
+    private fun validateTagName(name: String, excludeId: String?): String? {
+        if (name.isEmpty()) return "标签名称不能为空"
+        if (name.length > BuiltinTags.TAG_NAME_MAX_LEN) {
+            return "标签名称最多 ${BuiltinTags.TAG_NAME_MAX_LEN} 个字符"
+        }
+        val dup = tags().any { it.id != excludeId && it.name.equals(name, ignoreCase = true) }
+        if (dup) return "已存在同名标签"
+        return null
     }
 
     /** 已聚合的旧时段（session_agg）还原成区间，与明细合并后再汇总。 */
@@ -415,6 +638,221 @@ class JianzhiRepository(context: Context) {
         arr.toString(2)
     }
 
+    // ---------- v0.3.1 AI 数据导出（JSON / CSV 聚合摘要） ----------
+
+    fun exportAi(
+        startInclusive: LocalDate,
+        endInclusive: LocalDate,
+        format: AiExportFormat,
+        excluded: Set<String>,
+        open: List<Session> = emptyList(),
+    ): String {
+        val start = startInclusive
+        val end = if (endInclusive.isBefore(start)) start else endInclusive
+        val days = (ChronoUnit.DAYS.between(start, end).toInt() + 1).coerceAtLeast(1)
+        val effective = summaryRange(start, end, excluded, open, applyCorrections = true)
+        val raw = summaryRange(start, end, excluded, open, applyCorrections = false)
+        val tags = tags()
+        val links = appTagLinks()
+        val tagStats = TagAggregation.aggregate(effective, tags, links)
+        val tagsById = tags.associateBy { it.id }
+        val rawApps = raw.appSummaries.associateBy { it.pkg }
+
+        val apps = effective.appSummaries.map { a ->
+            val resolvedId = TagResolver.primaryTagId(a.pkg, links)
+                .let { if (tagsById.containsKey(it)) it else BuiltinTags.UNCATEGORIZED }
+            val tagName = tagsById[resolvedId]?.name ?: "未分类"
+            val originalFg = rawApps[a.pkg]?.foregroundMs ?: 0L
+            AiExportApp(
+                pkg = a.pkg,
+                name = appLabel(a.pkg),
+                tagId = resolvedId,
+                tagName = tagName,
+                foregroundMs = a.foregroundMs,
+                backgroundAudioMs = a.backgroundAudioMs,
+                foregroundOriginalMs = originalFg,
+                corrected = a.foregroundMs != originalFg,
+                hourlyMs = effective.appHourlyMs[a.pkg] ?: List(24) { 0L },
+            )
+        }
+
+        val corrections = ArrayList<AiExportCorrection>()
+        correctionsRange(start, end).forEach { (day, map) ->
+            for ((pkg, r) in map) {
+                corrections += AiExportCorrection(
+                    date = day.toString(),
+                    pkg = pkg,
+                    appName = if (pkg.isEmpty()) "前台总量" else appLabel(pkg),
+                    originalMs = r.originalMs,
+                    systemMs = r.systemMs,
+                    confirmedAt = r.confirmedAt,
+                )
+            }
+        }
+        corrections.sortWith(compareBy({ it.date }, { it.pkg }))
+
+        val payload = AiExportPayload(
+            startDate = start.toString(),
+            endDate = end.toString(),
+            days = days,
+            generatedAt = OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+            screenMs = effective.screenMs,
+            foregroundMs = effective.foregroundMs,
+            backgroundAudioMs = effective.backgroundAudioMs,
+            totalMs = effective.totalMs,
+            foregroundOriginalMs = raw.foregroundMs,
+            hourlyMs = effective.hourlyMs,
+            hourlyScreenMs = effective.hourlyScreenMs,
+            tags = tagStats,
+            apps = apps,
+            corrections = corrections,
+        )
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.CHINA).format(Date())
+        val base = "jianzhi_ai_${start}_${end}_${stamp}"
+        val written = ArrayList<String>()
+        if (format == AiExportFormat.JSON || format == AiExportFormat.BOTH) {
+            written += writeDownload("$base.json", "application/json", buildAiJson(payload, tagsById))
+        }
+        if (format == AiExportFormat.CSV || format == AiExportFormat.BOTH) {
+            written += writeDownload("$base.csv", "text/csv", AiExportCsv.buildCsv(payload))
+        }
+        return if (written.size == 1) {
+            "已导出：下载/简知/${written[0]}"
+        } else {
+            "已导出：下载/简知/${written.joinToString("、")}"
+        }
+    }
+
+    private fun buildAiJson(p: AiExportPayload, tagsById: Map<String, Tag>): String {
+        val root = JSONObject()
+
+        val fields = JSONObject().apply {
+            put("summary.totalMs", "前台应用 + 后台音频总计（毫秒，已应用系统修正）")
+            put("summary.foregroundOriginalMs", "系统修正前的前台总时长（毫秒）")
+            put("hourly[].totalMs", "0..23 本地时钟小时的总时长（跨天累计，毫秒）")
+            put("tags[].totalMs", "该标签下所有应用的总时长（前台 + 后台音频，毫秒）")
+            put("tags[].share", "该标签占范围总时长的比例（0..1）")
+            put("apps[].foregroundMs", "修正后的应用前台时长（毫秒）")
+            put("apps[].foregroundOriginalMs", "修正前的应用前台实测时长（毫秒）")
+            put("apps[].hourlyMs", "该应用 24 个本地小时桶的总时长（毫秒）")
+            put("corrections", "系统中确认过的修正记录：date 日期，pkg 为空表示前台总量，originalMs 为原实测，systemMs 为系统修正值")
+        }
+        val meta = JSONObject().apply {
+            put("app", "简知")
+            put("schemaVersion", 1)
+            put("generatedAt", p.generatedAt)
+            put("range", JSONObject().apply {
+                put("start", p.startDate)
+                put("end", p.endDate)
+                put("days", p.days)
+            })
+            put("units", "milliseconds")
+            put(
+                "description",
+                "本文件由简知在本机生成，用于给外部 AI 分析使用。数据仅包含所选时间范围的聚合统计，不包含设备信息、系统信息、原始事件、会话明细、页面文本或输入内容。"
+            )
+            put("fields", fields)
+            put("privacy", "不含设备型号、系统版本、系统账户信息、原始事件、会话明细、页面文本、聊天内容或输入内容。")
+        }
+        root.put("meta", meta)
+
+        root.put("summary", JSONObject().apply {
+            put("screenMs", p.screenMs)
+            put("foregroundMs", p.foregroundMs)
+            put("backgroundAudioMs", p.backgroundAudioMs)
+            put("totalMs", p.totalMs)
+            put("foregroundOriginalMs", p.foregroundOriginalMs)
+            put("corrected", p.corrected)
+        })
+
+        val hourly = JSONArray()
+        for (i in 0 until 24) {
+            hourly.put(JSONObject().apply {
+                put("hour", i)
+                put("totalMs", p.hourlyMs.getOrElse(i) { 0L })
+                put("screenMs", p.hourlyScreenMs.getOrElse(i) { 0L })
+            })
+        }
+        root.put("hourly", hourly)
+
+        val tags = JSONArray()
+        for (t in p.tags) {
+            val builtin = tagsById[t.tagId]?.builtin ?: false
+            val share = Math.round(t.share.toDouble() * 10000.0) / 10000.0
+            tags.put(JSONObject().apply {
+                put("id", t.tagId)
+                put("name", t.name)
+                put("builtin", builtin)
+                put("totalMs", t.totalMs)
+                put("foregroundMs", t.foregroundMs)
+                put("backgroundAudioMs", t.backgroundAudioMs)
+                put("share", share)
+            })
+        }
+        root.put("tags", tags)
+
+        val apps = JSONArray()
+        for (a in p.apps) {
+            val hours = JSONArray()
+            for (i in 0 until 24) hours.put(a.hourlyMs.getOrElse(i) { 0L })
+            apps.put(JSONObject().apply {
+                put("pkg", a.pkg)
+                put("name", a.name)
+                put("tagId", a.tagId)
+                put("tagName", a.tagName)
+                put("foregroundMs", a.foregroundMs)
+                put("backgroundAudioMs", a.backgroundAudioMs)
+                put("totalMs", a.totalMs)
+                put("foregroundOriginalMs", a.foregroundOriginalMs)
+                put("corrected", a.corrected)
+                put("hourlyMs", hours)
+            })
+        }
+        root.put("apps", apps)
+
+        val corrections = JSONArray()
+        for (c in p.corrections) {
+            corrections.put(JSONObject().apply {
+                put("date", c.date)
+                put("pkg", c.pkg)
+                put("appName", c.appName)
+                put("originalMs", c.originalMs)
+                put("systemMs", c.systemMs)
+                put("confirmedAt", c.confirmedAt)
+            })
+        }
+        root.put("corrections", corrections)
+        return root.toString(2)
+    }
+
+    private fun appLabel(pkg: String): String = runCatching {
+        val pm = appContext.packageManager
+        val info = pm.getApplicationInfo(pkg, 0)
+        pm.getApplicationLabel(info).toString().ifBlank { pkg }
+    }.getOrDefault(pkg)
+
+    private fun writeDownload(fileName: String, mime: String, content: String): String {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/简知")
+        }
+        val resolver = appContext.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("无法创建导出文件")
+        val ok = runCatching {
+            resolver.openOutputStream(uri)?.use { os ->
+                os.write(content.toByteArray(Charsets.UTF_8))
+            } ?: throw IllegalStateException("无法写入导出文件")
+        }
+        if (ok.isFailure) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw ok.exceptionOrNull() ?: IllegalStateException("无法写入导出文件")
+        }
+        return fileName
+    }
+
     private fun export(
         days: Int,
         excluded: Set<String>,
@@ -451,3 +889,4 @@ class JianzhiRepository(context: Context) {
     private fun localDateOfDayStart(dayStart: Long): LocalDate =
         Instant.ofEpochMilli(dayStart).atZone(ZoneId.systemDefault()).toLocalDate()
 }
+

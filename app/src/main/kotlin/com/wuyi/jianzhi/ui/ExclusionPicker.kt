@@ -299,8 +299,8 @@ private fun AppGridItem(app: InstalledApp, selected: Boolean, onToggle: () -> Un
     }
 }
 
-/** 读取已安装应用（应用名、包名、图标、是否有 launcher 入口），并补齐未安装的内置默认排除项。 */
-private fun loadInstalledApps(context: Context): List<InstalledApp> {
+/** 读取已安装应用（应用名、包名、图标、是否有 launcher 入口），并补齐未安装的内置默认排除项。v0.3.1 起供标签管理复用。 */
+internal fun loadInstalledApps(context: Context): List<InstalledApp> {
     val pm = context.packageManager
     val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     val launcherPkgs: Set<String> = runCatching {

@@ -75,18 +75,29 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
     val showComparisonUi = ProTemplate.isChildEnabled(settings, "view.comparison_dialog", "comparison") &&
         ProTemplate.isEnabled(settings, "processor.comparison")
     val showProViewUi = ProTemplate.isChildEnabled(settings, "view.pro_view", "pro_view")
+    val showDateRangeUi = ProTemplate.isChildEnabled(settings, "view.date_range", "date_range")
+    val showTagsUi = ProTemplate.isChildEnabled(settings, "view.tags", "tag_button")
     val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
 
     var rangeDialogOpen by rememberSaveable { mutableStateOf(false) }
     var comparisonOpen by rememberSaveable { mutableStateOf(false) }
     var visualizationOpen by rememberSaveable { mutableStateOf(false) }
     var rankingOpen by rememberSaveable { mutableStateOf(false) }
+    var tagsOpen by rememberSaveable { mutableStateOf(false) }
+    var tagManageOpen by rememberSaveable { mutableStateOf(false) }
     var rankingOrigin by remember { mutableStateOf(TransformOrigin.Center) }
 
     // 模块被关闭时，把对应的展开层/Dialog 状态一并收起，避免残留可交互入口。
     LaunchedEffect(showRankingUi) { if (!showRankingUi) rankingOpen = false }
     LaunchedEffect(showComparisonUi) { if (!showComparisonUi) comparisonOpen = false }
     LaunchedEffect(showProViewUi) { if (!showProViewUi) visualizationOpen = false }
+    LaunchedEffect(showTagsUi) {
+        if (!showTagsUi) {
+            tagsOpen = false
+            tagManageOpen = false
+        }
+    }
+    LaunchedEffect(showDateRangeUi) { if (!showDateRangeUi) rangeDialogOpen = false }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -152,12 +163,20 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
                         }
                     }
 
-                    // v0.3.0 REQ-008/REQ-009：时间范围按钮在实证对照左侧；实证对照右移。
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { rangeDialogOpen = true }) { Text("时间范围") }
-                        if (showComparisonUi) {
-                            Spacer(Modifier.width(8.dp))
-                            OutlinedButton(onClick = { comparisonOpen = true }) { Text("实证对照") }
+                    // v0.3.1：顶部按钮顺序 时间范围 → 实证对照（若开启）→ 标签，各自受展示层模块开关控制。
+                    if (showDateRangeUi || showComparisonUi || showTagsUi) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (showDateRangeUi) {
+                                OutlinedButton(onClick = { rangeDialogOpen = true }) { Text("时间范围") }
+                            }
+                            if (showComparisonUi) {
+                                if (showDateRangeUi) Spacer(Modifier.width(8.dp))
+                                OutlinedButton(onClick = { comparisonOpen = true }) { Text("实证对照") }
+                            }
+                            if (showTagsUi) {
+                                if (showDateRangeUi || showComparisonUi) Spacer(Modifier.width(8.dp))
+                                OutlinedButton(onClick = { tagsOpen = true }) { Text("标签") }
+                            }
                         }
                     }
                     if (showComparisonUi && state.isSingleDay && state.systemMinutes != null) {
@@ -318,7 +337,7 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
         }
     }
 
-    if (rangeDialogOpen) {
+    if (rangeDialogOpen && showDateRangeUi) {
         DateRangeDialog(state = state, vm = vm, onDismiss = { rangeDialogOpen = false })
     }
     if (comparisonOpen && showComparisonUi) {
@@ -326,6 +345,26 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
     }
     if (visualizationOpen && showProViewUi) {
         VisualizationDialog(state = state, onDismiss = { visualizationOpen = false })
+    }
+    if (tagsOpen && showTagsUi) {
+        TagDialog(
+            state = state,
+            onDismiss = { tagsOpen = false },
+            onOpenManage = {
+                tagsOpen = false
+                tagManageOpen = true
+            },
+        )
+    }
+    if (tagManageOpen && showTagsUi) {
+        TagManageDialog(
+            state = state,
+            vm = vm,
+            onDismiss = {
+                tagManageOpen = false
+                tagsOpen = true
+            },
+        )
     }
 }
 
