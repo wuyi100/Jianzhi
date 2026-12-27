@@ -44,7 +44,42 @@ enum class AiExportFormat(val label: String) {
     BOTH("JSON + CSV"),
 }
 
-class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 4) {
+/** 采集游标与状态机快照，保存在 SQLite 单行 collector_meta 表中，与 raw_events / sessions 同事务提交。 */
+data class CollectorMeta(
+    val timelineState: String = "",
+    val audioState: String = "",
+    val lastEventTs: Long = 0L,
+    val freshStart: Boolean = true,
+    val lastCleanupAt: Long = 0L,
+    val migratedFromSp: Boolean = false,
+)
+
+/** 单日汇总与原始汇总、修正记录的一次性读取结果（避免重复扫表）。 */
+data class DaySummaryPair(
+    val raw: DaySummary,
+    val effective: DaySummary,
+    val corrections: Map<String, CorrectionRecord>,
+)
+
+/** 多日汇总的一次性读取结果（同时提供修正前与修正后口径）。 */
+data class RangeSummaryPair(
+    val raw: DaySummary,
+    val effective: DaySummary,
+)
+
+class DbHelper private constructor(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 5) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        runCatching {
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -84,6 +119,7 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
         db.execSQL(CREATE_TAGS)
         db.execSQL(CREATE_APP_TAG_LINKS)
         db.execSQL(CREATE_APP_TAG_INDEX)
+        db.execSQL(CREATE_COLLECTOR_META)
         seedBuiltinTags(db)
     }
 
@@ -96,9 +132,29 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
             db.execSQL(CREATE_APP_TAG_INDEX)
             seedBuiltinTags(db)
         }
+        if (oldVersion < 5) {
+            db.execSQL(CREATE_COLLECTOR_META)
+        }
     }
 
     companion object {
+        @Volatile
+        private var instance: DbHelper? = null
+
+        fun getInstance(context: Context): DbHelper =
+            instance ?: synchronized(this) {
+                instance ?: DbHelper(context.applicationContext).also { instance = it }
+            }
+
+        const val CREATE_COLLECTOR_META =
+            "CREATE TABLE IF NOT EXISTS collector_meta(" +
+                "id INTEGER PRIMARY KEY CHECK(id = 1), " +
+                "timeline_state TEXT NOT NULL DEFAULT '', " +
+                "audio_state TEXT NOT NULL DEFAULT '', " +
+                "last_event_ts INTEGER NOT NULL DEFAULT 0, " +
+                "fresh_start INTEGER NOT NULL DEFAULT 1, " +
+                "last_cleanup_at INTEGER NOT NULL DEFAULT 0, " +
+                "migrated_from_sp INTEGER NOT NULL DEFAULT 0)"
         const val CREATE_SESSION_AGG =
             "CREATE TABLE IF NOT EXISTS session_agg(" +
                 "hour_start INTEGER NOT NULL, " +
@@ -152,12 +208,193 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
 
 /**
  * 本地仓储：原始事件与区间明细按保留天数清理；超期区间先按时段聚合成 session_agg 再删明细；系统数字。
- * 所有方法线程安全。
+ * 进程内共享同一个 DbHelper 与锁，避免多线程/多组件并发写事务撞锁。
  */
 class JianzhiRepository(context: Context) {
     private val appContext = context.applicationContext
-    private val helper = DbHelper(appContext)
-    private val lock = Any()
+    private val helper = DbHelper.getInstance(appContext)
+    private val lock = PROCESS_LOCK
+
+    companion object {
+        private val PROCESS_LOCK = Any()
+        private val RESET_EPOCH = java.util.concurrent.atomic.AtomicLong(0L)
+
+        @Volatile
+        private var instance: JianzhiRepository? = null
+
+        fun getInstance(context: Context): JianzhiRepository =
+            instance ?: synchronized(PROCESS_LOCK) {
+                instance ?: JianzhiRepository(context.applicationContext).also { instance = it }
+            }
+    }
+
+    val currentResetEpoch: Long get() = RESET_EPOCH.get()
+
+    // ---------- 采集游标与原子提交（v5 collector_meta） ----------
+
+    /**
+     * 读取 collector_meta；若尚未从旧版 SharedPreferences 迁移过，则一次性原子导入并标记 migrated_from_sp = 1。
+     * 旧 SP 键保持不动，避免回滚降级丢失状态。
+     */
+    fun readCollectorMeta(legacyPrefs: AppPrefs? = null): CollectorMeta = synchronized(lock) {
+        val db = helper.writableDatabase
+        val existing = queryCollectorMeta(db)
+        if (existing != null && existing.migratedFromSp) return@synchronized existing
+        if (existing != null && legacyPrefs == null) return@synchronized existing
+        val migrated = if (legacyPrefs != null) {
+            CollectorMeta(
+                timelineState = legacyPrefs.timelineState,
+                audioState = legacyPrefs.audioState,
+                lastEventTs = legacyPrefs.lastEventTs,
+                freshStart = legacyPrefs.freshStart,
+                lastCleanupAt = legacyPrefs.lastCleanupAt,
+                migratedFromSp = true,
+            )
+        } else {
+            CollectorMeta(migratedFromSp = false)
+        }
+        writeCollectorMetaLocked(db, migrated)
+        migrated
+    }
+
+    fun saveCollectorMeta(meta: CollectorMeta, expectedResetEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized false
+        writeCollectorMetaLocked(helper.writableDatabase, meta)
+        true
+    }
+
+    /** 更新 collector_meta 中的 last_cleanup_at（供 AppViewModel 启动清理与服务共享）。 */
+    fun recordCleanupAt(ts: Long) = synchronized(lock) {
+        val db = helper.writableDatabase
+        val existing = queryCollectorMeta(db) ?: CollectorMeta(migratedFromSp = false)
+        writeCollectorMetaLocked(db, existing.copy(lastCleanupAt = ts))
+    }
+
+    /** 时钟回拨后删除晚于 now 的原始事件，避免后续重复命中 CONFLICT_IGNORE 造成空转写事务。 */
+    fun deleteFutureEvents(now: Long) = synchronized(lock) {
+        helper.writableDatabase.delete("raw_events", "ts > ?", arrayOf(now.toString()))
+    }
+
+    /**
+     * 单事务原子提交：去重插入 raw_events → 仅将真正新插入且不倒退的事件喂给状态机 → 写闭合 sessions → 更新 collector_meta。
+     * - 使用编译 SQLiteStatement INSERT OR IGNORE 区分唯一冲突(-1L)与真实磁盘/IO 异常（会抛出并回滚）；
+     * - 若 expectedResetEpoch 已变更（发生 clearAll），在锁内直接放弃提交，防止清空前旧段复活。
+     */
+    fun commitUsageBatch(
+        events: List<RawEvent>,
+        machine: com.wuyi.jianzhi.core.engine.TimelineMachine,
+        fallbackCursorTs: Long,
+        audioState: String,
+        audioClosed: List<Session>,
+        freshStart: Boolean,
+        lastCleanupAt: Long,
+        expectedResetEpoch: Long? = null,
+    ): CollectorMeta? = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized null
+        val db = helper.writableDatabase
+        // 在副本上推进状态机，避免 SQLite 事务回滚时污染调用方的内存状态。
+        val working = com.wuyi.jianzhi.core.engine.TimelineMachine(machine.state)
+        db.beginTransaction()
+        try {
+            var maxInsertedTs = fallbackCursorTs
+            val newlyInserted = ArrayList<RawEvent>()
+            if (events.isNotEmpty()) {
+                val rawStmt = db.compileStatement(
+                    "INSERT OR IGNORE INTO raw_events(ts, type, pkg) VALUES (?, ?, ?)"
+                )
+                try {
+                    for (e in events) {
+                        rawStmt.clearBindings()
+                        rawStmt.bindLong(1, e.ts)
+                        rawStmt.bindString(2, e.type.name)
+                        rawStmt.bindString(3, e.pkg ?: "")
+                        val row = rawStmt.executeInsert()
+                        if (row != -1L) {
+                            newlyInserted += e
+                            if (e.ts > maxInsertedTs) maxInsertedTs = e.ts
+                        }
+                    }
+                } finally {
+                    rawStmt.close()
+                }
+            }
+            val closed = ArrayList<Session>(audioClosed.size + 4)
+            for (e in newlyInserted) {
+                // 仅推进不早于当前游标的新事件，避免迟到/重放事件倒灌活状态机。
+                if (e.ts >= fallbackCursorTs) {
+                    closed += working.onEvent(e)
+                }
+            }
+            closed += audioClosed
+            if (closed.isNotEmpty()) {
+                val sessStmt = db.compileStatement(
+                    "INSERT INTO sessions(kind, pkg, start, end) VALUES (?, ?, ?, ?)"
+                )
+                try {
+                    for (s in closed) {
+                        if (s.end <= s.start) continue
+                        sessStmt.clearBindings()
+                        sessStmt.bindString(1, s.kind.name)
+                        sessStmt.bindString(2, s.pkg ?: "")
+                        sessStmt.bindLong(3, s.start)
+                        sessStmt.bindLong(4, s.end)
+                        sessStmt.executeInsert()
+                    }
+                } finally {
+                    sessStmt.close()
+                }
+            }
+            val nextMeta = CollectorMeta(
+                timelineState = working.state.encode(),
+                audioState = audioState,
+                lastEventTs = maxInsertedTs,
+                freshStart = freshStart,
+                lastCleanupAt = lastCleanupAt,
+                migratedFromSp = true,
+            )
+            writeCollectorMetaLocked(db, nextMeta)
+            db.setTransactionSuccessful()
+            nextMeta
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun queryCollectorMeta(db: SQLiteDatabase): CollectorMeta? =
+        db.rawQuery(
+            "SELECT timeline_state, audio_state, last_event_ts, fresh_start, last_cleanup_at, migrated_from_sp " +
+                "FROM collector_meta WHERE id = 1",
+            null
+        ).use { c ->
+            if (!c.moveToFirst()) return@use null
+            CollectorMeta(
+                timelineState = c.getString(0),
+                audioState = c.getString(1),
+                lastEventTs = c.getLong(2),
+                freshStart = c.getInt(3) != 0,
+                lastCleanupAt = c.getLong(4),
+                migratedFromSp = c.getInt(5) != 0,
+            )
+        }
+
+    private fun writeCollectorMetaLocked(db: SQLiteDatabase, meta: CollectorMeta) {
+        val stmt = db.compileStatement(
+            "INSERT OR REPLACE INTO collector_meta(" +
+                "id, timeline_state, audio_state, last_event_ts, fresh_start, last_cleanup_at, migrated_from_sp" +
+                ") VALUES (1, ?, ?, ?, ?, ?, ?)"
+        )
+        try {
+            stmt.bindString(1, meta.timelineState)
+            stmt.bindString(2, meta.audioState)
+            stmt.bindLong(3, meta.lastEventTs)
+            stmt.bindLong(4, if (meta.freshStart) 1L else 0L)
+            stmt.bindLong(5, meta.lastCleanupAt)
+            stmt.bindLong(6, if (meta.migratedFromSp) 1L else 0L)
+            stmt.executeInsert()
+        } finally {
+            stmt.close()
+        }
+    }
 
     // ---------- 写入 ----------
 
@@ -183,25 +420,33 @@ class JianzhiRepository(context: Context) {
         inserted
     }
 
-    fun storeSessions(sessions: List<Session>) = synchronized(lock) {
-        if (sessions.isEmpty()) return
+    fun storeSessions(sessions: List<Session>, expectedResetEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized false
+        if (sessions.isEmpty()) return@synchronized true
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
-            for (s in sessions) {
-                if (s.end <= s.start) continue
-                val cv = ContentValues().apply {
-                    put("kind", s.kind.name)
-                    put("pkg", s.pkg ?: "")
-                    put("start", s.start)
-                    put("end", s.end)
+            val stmt = db.compileStatement(
+                "INSERT INTO sessions(kind, pkg, start, end) VALUES (?, ?, ?, ?)"
+            )
+            try {
+                for (s in sessions) {
+                    if (s.end <= s.start) continue
+                    stmt.clearBindings()
+                    stmt.bindString(1, s.kind.name)
+                    stmt.bindString(2, s.pkg ?: "")
+                    stmt.bindLong(3, s.start)
+                    stmt.bindLong(4, s.end)
+                    stmt.executeInsert()
                 }
-                db.insert("sessions", null, cv)
+            } finally {
+                stmt.close()
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        true
     }
 
     // ---------- 读取 ----------
@@ -235,6 +480,27 @@ class JianzhiRepository(context: Context) {
     }
 
     /**
+     * 单日一次性读取（修正前 raw、修正后 effective、以及当天修正记录），避免重复扫表。
+     * 使用 plusDays(1).atStartOfDay(zone) 处理 23h/25h 夏令时切换日。
+     */
+    fun summaryPair(
+        day: LocalDate,
+        excluded: Set<String>,
+        open: List<Session> = emptyList(),
+    ): DaySummaryPair {
+        val zone = ZoneId.systemDefault()
+        val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        // 在同一把锁内读取 sessions / session_agg / corrections，避免与 cleanup() 交错双计。
+        val (closed, recs) = synchronized(lock) {
+            (sessionsBetween(start, end) + aggregatedBetween(start, end)) to corrections(day)
+        }
+        val raw = Aggregation.summarize(closed + open, start, end, excluded)
+        val effective = Aggregation.applyCorrections(raw, recs)
+        return DaySummaryPair(raw, effective, recs)
+    }
+
+    /**
      * 单日汇总（默认应用 BUG-003 修正记录）。
      * applyCorrections=false 用于对照窗口展示「修正前原始实测」。
      */
@@ -244,12 +510,52 @@ class JianzhiRepository(context: Context) {
         open: List<Session> = emptyList(),
         applyCorrections: Boolean = true,
     ): DaySummary {
+        val pair = summaryPair(day, excluded, open)
+        return if (applyCorrections) pair.effective else pair.raw
+    }
+
+    /**
+     * 按起止日期（含首尾）一次范围查询同时返回修正前与修正后多日汇总。
+     * 将旧版 30×3=90 条逐日 SQL 压缩为 3 条范围 SQL（sessions / session_agg / corrections）。
+     */
+    fun summaryRangePair(
+        startInclusive: LocalDate,
+        endInclusive: LocalDate,
+        excluded: Set<String>,
+        open: List<Session> = emptyList(),
+    ): RangeSummaryPair {
+        val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
+        if (startInclusive == end) {
+            val single = summaryPair(startInclusive, excluded, open)
+            return RangeSummaryPair(single.raw, single.effective)
+        }
         val zone = ZoneId.systemDefault()
-        val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
-        val end = start + 86_400_000L
-        val closed = sessionsBetween(start, end) + aggregatedBetween(start, end)
-        val base = Aggregation.summarize(closed + open, start, end, excluded)
-        return if (applyCorrections) Aggregation.applyCorrections(base, corrections(day)) else base
+        val rangeStartMs = startInclusive.atStartOfDay(zone).toInstant().toEpochMilli()
+        val rangeEndMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        // 在同一把锁内读取 sessions / session_agg / corrections，避免与 cleanup() 交错双计。
+        val (closed, allCorrections) = synchronized(lock) {
+            (sessionsBetween(rangeStartMs, rangeEndMs) + aggregatedBetween(rangeStartMs, rangeEndMs)) to
+                correctionsRange(startInclusive, end)
+        }
+        val allSessions = closed + open
+
+        val rawList = ArrayList<DaySummary>()
+        val effList = ArrayList<DaySummary>()
+        var d = startInclusive
+        while (!d.isAfter(end)) {
+            val ds = d.atStartOfDay(zone).toInstant().toEpochMilli()
+            val de = d.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val daySessions = allSessions.filter { it.end > ds && it.start < de }
+            val raw = Aggregation.summarize(daySessions, ds, de, excluded)
+            val recs = allCorrections[d].orEmpty()
+            rawList += raw
+            effList += if (recs.isEmpty()) raw else Aggregation.applyCorrections(raw, recs)
+            d = d.plusDays(1)
+        }
+        return RangeSummaryPair(
+            raw = Aggregation.merge(rawList)!!,
+            effective = Aggregation.merge(effList)!!,
+        )
     }
 
     /**
@@ -264,18 +570,8 @@ class JianzhiRepository(context: Context) {
         open: List<Session> = emptyList(),
         applyCorrections: Boolean = true,
     ): DaySummary {
-        val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
-        val days = buildList {
-            var d = startInclusive
-            while (!d.isAfter(end)) {
-                add(d)
-                d = d.plusDays(1)
-            }
-        }
-        val list = days.map { d ->
-            summary(d, excluded, open, applyCorrections = applyCorrections)
-        }
-        return if (list.size == 1) list[0] else Aggregation.merge(list)!!
+        val pair = summaryRangePair(startInclusive, endInclusive, excluded, open)
+        return if (applyCorrections) pair.effective else pair.raw
     }
 
     /** v0.3.0 BUG-003：读取某天的修正记录（key 为包名，空字符串表示前台总量）。 */
@@ -319,18 +615,24 @@ class JianzhiRepository(context: Context) {
         helper.writableDatabase.delete("corrections", "day = ?", arrayOf(day.toString()))
     }
 
-    /** v0.3.1 AI 导出：读取范围（含首尾）内每天的修正记录；无记录的日期不放进结果。 */
+    /** v0.3.1 AI 导出：单条 SQL 范围读取每天的修正记录；无记录的日期不放进结果。 */
     fun correctionsRange(
         startInclusive: LocalDate,
         endInclusive: LocalDate,
     ): Map<LocalDate, Map<String, CorrectionRecord>> = synchronized(lock) {
         val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
-        val out = LinkedHashMap<LocalDate, Map<String, CorrectionRecord>>()
-        var d = startInclusive
-        while (!d.isAfter(end)) {
-            val recs = corrections(d)
-            if (recs.isNotEmpty()) out[d] = recs
-            d = d.plusDays(1)
+        val out = LinkedHashMap<LocalDate, MutableMap<String, CorrectionRecord>>()
+        helper.readableDatabase.rawQuery(
+            "SELECT day, pkg, system_ms, original_ms, confirmed_at FROM corrections " +
+                "WHERE day >= ? AND day <= ? ORDER BY day ASC, pkg ASC",
+            arrayOf(startInclusive.toString(), end.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val day = runCatching { LocalDate.parse(c.getString(0)) }.getOrNull() ?: continue
+                val pkg = c.getString(1)
+                out.getOrPut(day) { LinkedHashMap() }[pkg] =
+                    CorrectionRecord(pkg, c.getLong(2), c.getLong(3), c.getLong(4))
+            }
         }
         out
     }
@@ -546,19 +848,40 @@ class JianzhiRepository(context: Context) {
                 }
             }
             val split = Retention.split(oldSessions, cutoff, zone)
-            for (a in split.aggregated) {
-                val pkg = a.pkg ?: ""
-                val existing = db.rawQuery(
-                    "SELECT ms FROM session_agg WHERE hour_start = ? AND kind = ? AND pkg = ?",
-                    arrayOf(a.hourStart.toString(), a.kind.name, pkg)
-                ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
-                val cv = ContentValues().apply {
-                    put("hour_start", a.hourStart)
-                    put("kind", a.kind.name)
-                    put("pkg", pkg)
-                    put("ms", existing + a.ms)
+            if (split.aggregated.isNotEmpty()) {
+                // 兼容 minSdk 29 (SQLite 3.22，无 ON CONFLICT DO UPDATE)：
+                // 单条 SELECT 预取现有聚合桶进 HashMap，再用编译 SQLiteStatement 批量 INSERT OR REPLACE，消除 N+1。
+                val minHour = split.aggregated.minOf { it.hourStart }
+                val maxHour = split.aggregated.maxOf { it.hourStart }
+                val existingMap = HashMap<Triple<Long, String, String>, Long>(split.aggregated.size)
+                db.rawQuery(
+                    "SELECT hour_start, kind, pkg, ms FROM session_agg WHERE hour_start >= ? AND hour_start <= ?",
+                    arrayOf(minHour.toString(), maxHour.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val key = Triple(c.getLong(0), c.getString(1), c.getString(2))
+                        existingMap[key] = c.getLong(3)
+                    }
                 }
-                db.insertWithOnConflict("session_agg", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                val stmt = db.compileStatement(
+                    "INSERT OR REPLACE INTO session_agg(hour_start, kind, pkg, ms) VALUES (?, ?, ?, ?)"
+                )
+                try {
+                    for (a in split.aggregated) {
+                        val pkg = a.pkg ?: ""
+                        val key = Triple(a.hourStart, a.kind.name, pkg)
+                        val totalMs = (existingMap[key] ?: 0L) + a.ms
+                        existingMap[key] = totalMs
+                        stmt.clearBindings()
+                        stmt.bindLong(1, a.hourStart)
+                        stmt.bindString(2, a.kind.name)
+                        stmt.bindString(3, pkg)
+                        stmt.bindLong(4, totalMs)
+                        stmt.executeInsert()
+                    }
+                } finally {
+                    stmt.close()
+                }
             }
             // 2) 删除完全早于截止的区间；跨越截止的区间截掉旧部分
             db.delete("sessions", "end <= ?", arrayOf(cutoff.toString()))
@@ -584,7 +907,20 @@ class JianzhiRepository(context: Context) {
             db.delete("session_agg", null, null)
             db.delete("system_numbers", null, null)
             db.delete("corrections", null, null)
+            writeCollectorMetaLocked(
+                db,
+                CollectorMeta(
+                    timelineState = "",
+                    audioState = "",
+                    lastEventTs = System.currentTimeMillis(),
+                    freshStart = true,
+                    lastCleanupAt = 0L,
+                    migratedFromSp = true,
+                ),
+            )
             db.setTransactionSuccessful()
+            // 仅在事务成功后递增，确保所有并发在途采集写入被拦截放弃。
+            RESET_EPOCH.incrementAndGet()
         } finally {
             db.endTransaction()
         }
@@ -650,8 +986,9 @@ class JianzhiRepository(context: Context) {
         val start = startInclusive
         val end = if (endInclusive.isBefore(start)) start else endInclusive
         val days = (ChronoUnit.DAYS.between(start, end).toInt() + 1).coerceAtLeast(1)
-        val effective = summaryRange(start, end, excluded, open, applyCorrections = true)
-        val raw = summaryRange(start, end, excluded, open, applyCorrections = false)
+        val rangePair = summaryRangePair(start, end, excluded, open)
+        val effective = rangePair.effective
+        val raw = rangePair.raw
         val tags = tags()
         val links = appTagLinks()
         val tagStats = TagAggregation.aggregate(effective, tags, links)

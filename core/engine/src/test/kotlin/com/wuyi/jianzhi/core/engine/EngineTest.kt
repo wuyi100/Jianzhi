@@ -238,6 +238,84 @@ class EngineTest {
     }
 
     @Test
+    fun `screen on while locked does not resume foreground timer`() {
+        val m = TimelineMachine()
+        m.onEvent(RawEvent(t0, EventType.SCREEN_INTERACTIVE))
+        m.onEvent(RawEvent(t0 + 1000, EventType.KEYGUARD_HIDDEN))
+        m.onEvent(RawEvent(t0 + 2000, EventType.ACTIVITY_RESUMED, "com.tencent.mm"))
+        // 锁屏应闭合前台与屏幕在线段
+        val lockClosed = m.onEvent(RawEvent(t0 + 12_000, EventType.KEYGUARD_SHOWN))
+        assertEquals(2, lockClosed.size)
+        // 灭屏后再亮屏（但仍锁屏）：不应提前恢复 fgSince 或 screenSince
+        m.onEvent(RawEvent(t0 + 13_000, EventType.SCREEN_NON_INTERACTIVE))
+        m.onEvent(RawEvent(t0 + 20_000, EventType.SCREEN_INTERACTIVE))
+        assertTrue(m.openSessions(t0 + 50_000).isEmpty())
+        // 真正解锁后才恢复计时
+        m.onEvent(RawEvent(t0 + 50_000, EventType.KEYGUARD_HIDDEN))
+        val open = m.openSessions(t0 + 60_000)
+        assertEquals(2, open.size)
+        assertEquals(10_000L, open.first { it.kind == SessionKind.FOREGROUND }.durationMs)
+    }
+
+    @Test
+    fun `keyguard hidden while screen non-interactive does not resume foreground timer`() {
+        val m = TimelineMachine()
+        m.onEvent(RawEvent(t0, EventType.SCREEN_INTERACTIVE))
+        m.onEvent(RawEvent(t0 + 1000, EventType.KEYGUARD_HIDDEN))
+        m.onEvent(RawEvent(t0 + 2000, EventType.ACTIVITY_RESUMED, "com.tencent.mm"))
+        m.onEvent(RawEvent(t0 + 5000, EventType.SCREEN_NON_INTERACTIVE))
+        m.onEvent(RawEvent(t0 + 10_000, EventType.KEYGUARD_HIDDEN))
+        assertTrue(m.openSessions(t0 + 20_000).isEmpty())
+    }
+
+    @Test
+    fun `device shutdown closes open sessions and startup stays locked`() {
+        val m = TimelineMachine()
+        m.onEvent(RawEvent(t0, EventType.SCREEN_INTERACTIVE))
+        m.onEvent(RawEvent(t0 + 1000, EventType.KEYGUARD_HIDDEN))
+        m.onEvent(RawEvent(t0 + 2000, EventType.ACTIVITY_RESUMED, "com.tencent.mm"))
+        val closed = m.onEvent(RawEvent(t0 + 12_000, EventType.DEVICE_SHUTDOWN))
+        assertEquals(2, closed.size)
+        assertEquals(10_000L, closed.first { it.kind == SessionKind.FOREGROUND }.durationMs)
+        assertTrue(m.openSessions(t0 + 20_000).isEmpty())
+        // 开机后仍保持锁屏未交互状态
+        m.onEvent(RawEvent(t0 + 60_000, EventType.DEVICE_STARTUP))
+        assertTrue(m.openSessions(t0 + 90_000).isEmpty())
+        assertTrue(m.state.locked)
+        assertFalse(m.state.interactive)
+    }
+
+    @Test
+    fun `same timestamp events sort deterministically with closures before resumes`() {
+        val events = listOf(
+            RawEvent(t0, EventType.ACTIVITY_RESUMED, "com.b"),
+            RawEvent(t0, EventType.KEYGUARD_HIDDEN),
+            RawEvent(t0, EventType.SCREEN_INTERACTIVE),
+            RawEvent(t0, EventType.ACTIVITY_PAUSED, "com.a"),
+            RawEvent(t0, EventType.SCREEN_NON_INTERACTIVE),
+        ).sortedWith(compareBy({ it.ts }, { TimelineMachine.eventPriority(it.type) }))
+        assertEquals(EventType.ACTIVITY_PAUSED, events.first().type)
+        assertEquals(EventType.ACTIVITY_RESUMED, events.last().type)
+    }
+
+    @Test
+    fun `syncSystemState recovers unlocked foreground when keyguard hidden event is absent`() {
+        val m = TimelineMachine()
+        m.onEvent(RawEvent(t0, EventType.ACTIVITY_RESUMED, "com.wuyi.jianzhi"))
+        // 无前置 KEYGUARD_HIDDEN 时默认 locked=true，不误计
+        assertTrue(m.openSessions(t0 + 5_000).isEmpty())
+        // 用真实系统状态校准为亮屏解锁
+        val closed1 = m.syncSystemState(interactive = true, locked = false, ts = t0 + 5_000)
+        assertTrue(closed1.isEmpty())
+        assertEquals(2, m.openSessions(t0 + 15_000).size)
+        // 若系统报告仍锁屏（即使亮屏），应闭合进行中时段并停止计时
+        val closed2 = m.syncSystemState(interactive = true, locked = true, ts = t0 + 15_000)
+        assertEquals(2, closed2.size)
+        assertEquals(10_000L, closed2.first { it.kind == SessionKind.FOREGROUND }.durationMs)
+        assertTrue(m.openSessions(t0 + 25_000).isEmpty())
+    }
+
+    @Test
     fun `cleanup only deletes detail tables and keeps session_agg and system_numbers`() {
         // core:data 是 Android 库，cleanup 依赖 SQLite，无法在纯 JVM 的 engine 模块直接执行；
         // 这里对仓储源码做回归守卫：cleanup 只删除 raw_events / sessions 明细，

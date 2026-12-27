@@ -129,10 +129,8 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
 @Composable
 private fun SponsorDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    // 收款码图片资源名为 sponsor_wechat_qr（当前为 drawable/sponsor_wechat_qr.webp）；修改资源后自动显示。
-    val qrResId = remember(context) {
-        context.resources.getIdentifier("sponsor_wechat_qr", "drawable", context.packageName)
-    }
+    // 静态引用 R.drawable.sponsor_wechat_qr，避免开启 isShrinkResources 时反射加载被误删。
+    val qrResId = com.wuyi.jianzhi.R.drawable.sponsor_wechat_qr
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -164,29 +162,13 @@ private fun SponsorDialog(onDismiss: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(14.dp))
-                    if (qrResId != 0) {
-                        Image(
-                            painter = painterResource(qrResId),
-                            contentDescription = "微信收款码",
-                            modifier = Modifier
-                                .size(260.dp)
-                                .clip(RoundedCornerShape(16.dp)),
-                        )
-                    } else {
-                        Box(
-                            Modifier
-                                .size(260.dp)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                "微信收款码待补充",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                    Image(
+                        painter = painterResource(qrResId),
+                        contentDescription = "微信收款码",
+                        modifier = Modifier
+                            .size(260.dp)
+                            .clip(RoundedCornerShape(16.dp)),
+                    )
                     Spacer(Modifier.height(12.dp))
                     Text(
                         "支持创作者",

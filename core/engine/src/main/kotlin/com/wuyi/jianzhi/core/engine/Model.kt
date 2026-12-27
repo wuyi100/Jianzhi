@@ -10,6 +10,8 @@ enum class EventType {
     SCREEN_NON_INTERACTIVE,
     KEYGUARD_SHOWN,
     KEYGUARD_HIDDEN,
+    DEVICE_SHUTDOWN,
+    DEVICE_STARTUP,
 }
 
 data class RawEvent(
@@ -135,7 +137,7 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
             EventType.SCREEN_INTERACTIVE -> {
                 st = st.copy(interactive = true)
                 if (!st.locked && st.screenSince == null) st = st.copy(screenSince = ts)
-                if (st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+                if (!st.locked && st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
             }
 
             EventType.SCREEN_NON_INTERACTIVE -> {
@@ -153,11 +155,41 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
             EventType.KEYGUARD_HIDDEN -> {
                 st = st.copy(locked = false)
                 if (st.interactive && st.screenSince == null) st = st.copy(screenSince = ts)
-                if (st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+                if (st.interactive && st.fgPkg != null && st.fgSince == null) st = st.copy(fgSince = ts)
+            }
+
+            EventType.DEVICE_SHUTDOWN -> {
+                closeScreen()
+                closeFg()
+                st = TimelineState(interactive = false, locked = true)
+            }
+
+            EventType.DEVICE_STARTUP -> {
+                // 重启后默认处于锁屏待解锁态，等后续 SCREEN_INTERACTIVE / KEYGUARD_HIDDEN / ACTIVITY_RESUMED 恢复。
+                closeScreen()
+                closeFg()
+                st = TimelineState(interactive = false, locked = true)
             }
         }
         state = st
         return out
+    }
+
+    companion object {
+        /**
+         * 同一毫秒多事件的确定性因果排序：
+         * 先闭合/锁屏/关机，再唤醒/解锁，最后切前台，避免排序抖动造成假段或漏段。
+         */
+        fun eventPriority(type: EventType): Int = when (type) {
+            EventType.ACTIVITY_PAUSED -> 0
+            EventType.KEYGUARD_SHOWN -> 1
+            EventType.SCREEN_NON_INTERACTIVE -> 2
+            EventType.DEVICE_SHUTDOWN -> 3
+            EventType.DEVICE_STARTUP -> 4
+            EventType.SCREEN_INTERACTIVE -> 5
+            EventType.KEYGUARD_HIDDEN -> 6
+            EventType.ACTIVITY_RESUMED -> 7
+        }
     }
 
     /** 当前尚未闭合的时段（用于实时查询，不改变状态）。 */
@@ -177,6 +209,40 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
             screenSince = if (state.screenSince != null) now else null,
             fgSince = if (state.fgSince != null) now else null,
         )
+    }
+
+    /**
+     * 用系统真实电源/锁屏状态（PowerManager.isInteractive / KeyguardManager.isKeyguardLocked）校准状态机。
+     * 解决首次安装、开机即解锁、或无密码锁屏/部分 ROM 缺失 KEYGUARD_HIDDEN 事件时长期卡死在 locked=true 导致 0 计时的缺陷。
+     */
+    fun syncSystemState(interactive: Boolean, locked: Boolean, ts: Long): List<Session> {
+        val out = mutableListOf<Session>()
+        var st = state
+        val wasUnlocked = st.unlocked
+        val nowUnlocked = interactive && !locked
+        if (wasUnlocked && !nowUnlocked) {
+            st.screenSince?.let { if (ts > it) out += Session(SessionKind.SCREEN, null, it, ts) }
+            val pkg = st.fgPkg
+            val since = st.fgSince
+            if (pkg != null && since != null && ts > since) {
+                out += Session(SessionKind.FOREGROUND, pkg, since, ts)
+            }
+            st = st.copy(
+                interactive = interactive,
+                locked = locked,
+                screenSince = null,
+                fgSince = null,
+            )
+        } else {
+            st = st.copy(
+                interactive = interactive,
+                locked = locked,
+                screenSince = if (nowUnlocked) (st.screenSince ?: ts) else null,
+                fgSince = if (nowUnlocked && st.fgPkg != null) (st.fgSince ?: ts) else null,
+            )
+        }
+        state = st
+        return out
     }
 
     /** 所有当前打开的时段在 now 处闭合并返回；reset=true 时清空状态。 */

@@ -231,6 +231,15 @@ fun ExclusionPicker(state: UiState, vm: AppViewModel, onDismiss: () -> Unit) {
 
 @Composable
 private fun AppGridItem(app: InstalledApp, selected: Boolean, onToggle: () -> Unit) {
+    val context = LocalContext.current
+    var icon by remember(app.pkg, app.installed) {
+        mutableStateOf(app.icon ?: if (app.installed) com.wuyi.jianzhi.util.AppMetaCache.getCachedIcon(app.pkg) else null)
+    }
+    LaunchedEffect(app.pkg, app.installed) {
+        if (icon == null && app.installed) {
+            icon = com.wuyi.jianzhi.util.AppMetaCache.loadIcon(context, app.pkg)
+        }
+    }
     val shape = RoundedCornerShape(16.dp)
     val bg = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else Color.Transparent
     Column(
@@ -242,9 +251,10 @@ private fun AppGridItem(app: InstalledApp, selected: Boolean, onToggle: () -> Un
             .padding(vertical = 8.dp, horizontal = 4.dp),
     ) {
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-            if (app.icon != null) {
+            val resolvedIcon = icon
+            if (resolvedIcon != null) {
                 Image(
-                    bitmap = app.icon,
+                    bitmap = resolvedIcon,
                     contentDescription = app.label,
                     modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)),
                 )
@@ -307,9 +317,10 @@ internal fun loadInstalledApps(context: Context): List<InstalledApp> {
         @Suppress("DEPRECATION")
         pm.queryIntentActivities(launcherIntent, 0).map { it.activityInfo.packageName }.toSet()
     }.getOrDefault(emptySet())
+    // 去掉 GET_META_DATA，避免为 361 个应用反序列化无用 meta-data；图标改为可见项按需走 AppMetaCache 解码。
     val installedApps = runCatching {
         @Suppress("DEPRECATION")
-        pm.getInstalledApplications(PackageManager.GET_META_DATA)
+        pm.getInstalledApplications(0)
     }.getOrDefault(emptyList())
 
     val out = ArrayList<InstalledApp>(installedApps.size + DefaultExclusions.PACKAGES.size)
@@ -317,15 +328,12 @@ internal fun loadInstalledApps(context: Context): List<InstalledApp> {
     for (ai in installedApps) {
         val pkg = ai.packageName ?: continue
         if (!seen.add(pkg)) continue
-        val label = runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(pkg)
-        val icon: ImageBitmap? = runCatching {
-            @Suppress("DEPRECATION")
-            ai.loadIcon(pm).toBitmap(72, 72).asImageBitmap()
-        }.getOrNull()
+        val label = runCatching { pm.getApplicationLabel(ai).toString() }.getOrDefault(pkg).ifBlank { pkg }
+        com.wuyi.jianzhi.util.AppMetaCache.putLabel(pkg, label)
         out += InstalledApp(
             pkg = pkg,
-            label = label.ifBlank { pkg },
-            icon = icon,
+            label = label,
+            icon = null,
             hasLauncher = pkg in launcherPkgs,
             isBuiltin = pkg in DefaultExclusions.PACKAGES,
             installed = true,

@@ -21,6 +21,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -397,6 +401,7 @@ private fun RankingOverlayHost(
 @Composable
 private fun RankingOverlay(state: UiState, onClose: () -> Unit, backEnabled: Boolean) {
     var selectedPkg by rememberSaveable { mutableStateOf<String?>(null) }
+    val rankingListState = rememberLazyListState()
 
     // 系统返回键：详情页先回排行，排行层再关闭；仅在展开层可见时接管。
     BackHandler(enabled = backEnabled) {
@@ -444,7 +449,7 @@ private fun RankingOverlay(state: UiState, onClose: () -> Unit, backEnabled: Boo
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { pkg ->
                 if (pkg == null) {
-                    FullRankingList(state = state, onSelectApp = { selectedPkg = it })
+                    FullRankingList(state = state, listState = rankingListState, onSelectApp = { selectedPkg = it })
                 } else {
                     AppDetailContent(state = state, pkg = pkg)
                 }
@@ -454,27 +459,32 @@ private fun RankingOverlay(state: UiState, onClose: () -> Unit, backEnabled: Boo
 }
 
 @Composable
-private fun FullRankingList(state: UiState, onSelectApp: (String) -> Unit) {
+private fun FullRankingList(state: UiState, listState: LazyListState, onSelectApp: (String) -> Unit) {
     val apps = state.summary?.appSummaries ?: emptyList()
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+    val maxMs = remember(apps) { apps.maxOfOrNull { it.totalMs }?.coerceAtLeast(1L) ?: 1L }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        Text(
-            "范围：${rangeDisplayTitle(state)} · 口径：前台时长 + 后台音频时长（排除系统组件）",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 8.dp),
-        )
-        if (apps.isEmpty()) {
+        item(key = "ranking_header") {
             Text(
-                "暂无应用排行数据。",
-                style = MaterialTheme.typography.bodyMedium,
+                "范围：${rangeDisplayTitle(state)} · 口径：前台时长 + 后台音频时长（排除系统组件）",
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 24.dp),
+                modifier = Modifier.padding(bottom = 8.dp),
             )
+        }
+        if (apps.isEmpty()) {
+            item(key = "ranking_empty") {
+                Text(
+                    "暂无应用排行数据。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 24.dp),
+                )
+            }
         } else {
-            val maxMs = apps.maxOf { it.totalMs }.coerceAtLeast(1L)
-            apps.forEach { app ->
+            items(apps, key = { it.pkg }) { app ->
                 AppUsageRow(
                     pkg = app.pkg,
                     ms = app.totalMs,
@@ -484,7 +494,9 @@ private fun FullRankingList(state: UiState, onSelectApp: (String) -> Unit) {
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
+        item(key = "ranking_footer") {
+            Spacer(Modifier.height(16.dp))
+        }
     }
 }
 
