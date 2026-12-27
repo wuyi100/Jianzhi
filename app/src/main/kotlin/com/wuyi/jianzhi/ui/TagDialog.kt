@@ -81,7 +81,8 @@ fun TagDialog(
 
     // 当前范围变化后，如果原来选中的标签已有数据消失，则回退到有数据的标签（默认最大）。
     val selected = stats.firstOrNull { it.tagId == selectedTagId } ?: stats.firstOrNull()
-    LaunchedEffect(stats.map { it.tagId }) {
+    val tagIdsKey = remember(stats) { stats.joinToString(",") { it.tagId } }
+    LaunchedEffect(tagIdsKey) {
         if (selectedTagId != null && stats.none { it.tagId == selectedTagId }) {
             selectedTagId = stats.firstOrNull()?.tagId
         }
@@ -206,17 +207,21 @@ fun TagDialog(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Spacer(Modifier.height(2.dp))
-                            val maxMs = current.apps.maxOfOrNull { it.totalMs }?.coerceAtLeast(1L) ?: 1L
-                            current.apps.forEach { app ->
-                                AppUsageRow(
-                                    pkg = app.pkg,
-                                    ms = app.totalMs,
-                                    maxMs = maxMs,
-                                    kindLabel = if (app.backgroundAudioMs > 0) {
-                                        "含后台音频 ${tagDuration(app.backgroundAudioMs)}"
-                                    } else null,
-                                    durationText = tagDuration(app.totalMs),
-                                )
+                            val maxMs = remember(current.apps) { current.apps.maxOfOrNull { it.totalMs }?.coerceAtLeast(1L) ?: 1L }
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                            ) {
+                                items(current.apps, key = { it.pkg }) { app ->
+                                    AppUsageRow(
+                                        pkg = app.pkg,
+                                        ms = app.totalMs,
+                                        maxMs = maxMs,
+                                        kindLabel = if (app.backgroundAudioMs > 0) {
+                                            "含后台音频 ${tagDuration(app.backgroundAudioMs)}"
+                                        } else null,
+                                        durationText = tagDuration(app.totalMs),
+                                    )
+                                }
                             }
                             Text(
                                 "统计口径：前台 + 后台音频都按 App 当前标签计入，与首页「总计使用」一致；使用系统修正后的数值，改标签后历史统计实时重算。",
@@ -457,13 +462,23 @@ private fun AppTagRow(
     manual: Boolean,
     onClick: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var icon by remember(app.pkg, app.installed) {
+        mutableStateOf(app.icon ?: if (app.installed) com.wuyi.jianzhi.util.AppMetaCache.getCachedIcon(app.pkg) else null)
+    }
+    LaunchedEffect(app.pkg, app.installed) {
+        if (icon == null && app.installed) {
+            icon = com.wuyi.jianzhi.util.AppMetaCache.loadIcon(context, app.pkg)
+        }
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 7.dp),
     ) {
-        if (app.icon != null) {
+        val resolvedIcon = icon
+        if (resolvedIcon != null) {
             Image(
-                bitmap = app.icon,
+                bitmap = resolvedIcon,
                 contentDescription = null,
                 modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
             )

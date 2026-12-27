@@ -129,10 +129,8 @@ fun AboutScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier)
 @Composable
 private fun SponsorDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    // 收款码图片资源名为 sponsor_wechat_qr（当前为 drawable/sponsor_wechat_qr.webp）；修改资源后自动显示。
-    val qrResId = remember(context) {
-        context.resources.getIdentifier("sponsor_wechat_qr", "drawable", context.packageName)
-    }
+    // 静态引用 R.drawable.sponsor_wechat_qr，避免开启 isShrinkResources 时反射加载被误删。
+    val qrResId = com.wuyi.jianzhi.R.drawable.sponsor_wechat_qr
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),

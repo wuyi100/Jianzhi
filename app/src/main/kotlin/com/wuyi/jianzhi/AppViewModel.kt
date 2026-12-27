@@ -107,9 +107,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 仅 App 侧 UI 状态（不动 core 的 AppPrefs 文件） */
     private val uiPrefs = app.getSharedPreferences("jianzhi_ui_prefs", Context.MODE_PRIVATE)
     private val startupCleanupDone = AtomicBoolean(false)
-    /** 单日系统 UsageStats 缓存：同一天不重复查询；onResume 时清空以反映新授权/新数据。 */
-    private val usageCache = HashMap<LocalDate, SystemUsage>()
+    /** 单日系统 UsageStats 缓存 key：含日期/授权状态/排除集合/时区，避免权限变更、改排除名单或切时区读到陈旧结果。 */
+    private data class UsageCacheKey(
+        val day: LocalDate,
+        val hasAccess: Boolean,
+        val excluded: Set<String>,
+        val zoneId: ZoneId,
+    )
+    private val usageCache = HashMap<UsageCacheKey, SystemUsage>()
     private val usageCacheLock = Any()
+    private val checkUpdateRunning = AtomicBoolean(false)
 
     private val _state = MutableStateFlow(UiState(proSettings = proStore.load()))
     val state: StateFlow<UiState> = _state
@@ -189,7 +196,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val singleDay = start == end
         val open = if (end == today) CollectorState.openSessions.value else emptyList()
         val excluded = prefs.excludedPackages().toSet()
-        if (forceUsage) synchronized(usageCacheLock) { usageCache.remove(end) }
+        if (forceUsage) synchronized(usageCacheLock) { usageCache.keys.removeAll { it.day == end } }
 
         val result = withContext(Dispatchers.IO) {
             val settings = proStore.load()
@@ -229,14 +236,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val sys = if (singleDay) repo.systemMinutes(end) else null
             val tags = repo.tags()
             val links = repo.appTagLinks()
+            val permissions = PermissionUtils.status(app)
             val systemUsage = if (singleDay) {
-                val cached = synchronized(usageCacheLock) { usageCache[end] }
+                val zone = ZoneId.systemDefault()
+                val key = UsageCacheKey(end, permissions.usageAccess, excluded, zone)
+                val cached = synchronized(usageCacheLock) { usageCache[key] }
                 cached ?: UsageCalc.collect(
                     app,
-                    end.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
-                    end.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                    end.atStartOfDay(zone).toInstant().toEpochMilli(),
+                    end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli(),
                     excluded,
-                ).also { synchronized(usageCacheLock) { usageCache[end] = it } }
+                ).also { fresh ->
+                    // 未授权或空结果不缓存，避免刚授予权限后仍返回 0。
+                    if (permissions.usageAccess && fresh.totalForegroundMs > 0L) {
+                        synchronized(usageCacheLock) { usageCache[key] = fresh }
+                    }
+                }
             } else {
                 SystemUsage(0L, emptyMap())
             }
@@ -249,7 +264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 tags = tags,
                 appTagLinks = links,
                 proSettings = settings,
-                permissions = PermissionUtils.status(app),
+                permissions = permissions,
                 paused = prefs.paused,
                 retentionDays = prefs.retentionDays,
                 extraExclusions = prefs.extraExclusions,
@@ -649,9 +664,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun checkUpdate() {
+        if (!checkUpdateRunning.compareAndSet(false, true)) return
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { Updater.latestRelease() }
-            _state.update { it.copy(updateMessage = result) }
+            try {
+                val result = withContext(Dispatchers.IO) { Updater.latestRelease() }
+                _state.update { it.copy(updateMessage = result) }
+            } finally {
+                checkUpdateRunning.set(false)
+            }
         }
     }
 

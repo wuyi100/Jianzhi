@@ -25,21 +25,25 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
 import com.wuyi.jianzhi.core.engine.TimeFormat
+import com.wuyi.jianzhi.util.AppMetaCache
 import java.time.LocalTime
 
 @Composable
@@ -85,36 +89,43 @@ fun StatCard(
     }
 }
 
-/** 应用名称兜底：读取失败时回退包名。供图表 / 选择器 / 详情共用。 */
+/** 应用名称兜底：走共享缓存 + IO 异步加载，避免主线程 PM IPC。 */
 @Composable
 fun rememberAppLabel(pkg: String): String {
     val context = LocalContext.current
-    return remember(pkg) {
-        try {
-            context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(pkg, 0)).toString()
-        } catch (e: Exception) {
-            pkg
+    var label by remember(pkg) { mutableStateOf(AppMetaCache.getCachedLabel(pkg) ?: pkg) }
+    LaunchedEffect(pkg) {
+        if (AppMetaCache.getCachedLabel(pkg) == null) {
+            label = AppMetaCache.loadLabel(context, pkg)
         }
     }
+    return label
 }
 
 @Composable
-fun rememberAppIcon(pkg: String): androidx.compose.ui.graphics.ImageBitmap? {
+fun rememberAppIcon(pkg: String): ImageBitmap? {
     val context = LocalContext.current
-    return remember(pkg) {
-        try {
-            context.packageManager.getApplicationIcon(context.packageManager.getApplicationInfo(pkg, 0))
-                .toBitmap(96, 96).asImageBitmap()
-        } catch (e: Exception) {
-            null
+    var icon by remember(pkg) { mutableStateOf(AppMetaCache.getCachedIcon(pkg)) }
+    LaunchedEffect(pkg) {
+        if (icon == null) {
+            icon = AppMetaCache.loadIcon(context, pkg)
         }
     }
+    return icon
 }
 
 @Composable
 fun AppIdentityRow(pkg: String, modifier: Modifier = Modifier) {
-    val label = rememberAppLabel(pkg)
-    val icon = rememberAppIcon(pkg)
+    val context = LocalContext.current
+    var identity by remember(pkg) {
+        mutableStateOf((AppMetaCache.getCachedLabel(pkg) ?: pkg) to AppMetaCache.getCachedIcon(pkg))
+    }
+    LaunchedEffect(pkg) {
+        if (identity.second == null || AppMetaCache.getCachedLabel(pkg) == null) {
+            identity = AppMetaCache.loadIdentity(context, pkg)
+        }
+    }
+    val (label, icon) = identity
     Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier.fillMaxWidth()) {
         if (icon != null) {
             Image(
@@ -182,17 +193,15 @@ fun AppUsageRow(
     onClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val (label, icon) = remember(pkg) {
-        try {
-            val pm = context.packageManager
-            val ai = pm.getApplicationInfo(pkg, 0)
-            val l = pm.getApplicationLabel(ai).toString()
-            val d = pm.getApplicationIcon(ai)
-            l to d.toBitmap(96, 96).asImageBitmap()
-        } catch (e: Exception) {
-            pkg to null
+    var identity by remember(pkg) {
+        mutableStateOf((AppMetaCache.getCachedLabel(pkg) ?: pkg) to AppMetaCache.getCachedIcon(pkg))
+    }
+    LaunchedEffect(pkg) {
+        if (identity.second == null || AppMetaCache.getCachedLabel(pkg) == null) {
+            identity = AppMetaCache.loadIdentity(context, pkg)
         }
     }
+    val (label, icon) = identity
     val rowModifier = if (onClick != null) {
         modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 6.dp)
     } else {

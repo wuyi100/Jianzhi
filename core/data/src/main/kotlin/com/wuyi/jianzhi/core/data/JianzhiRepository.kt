@@ -463,7 +463,8 @@ class JianzhiRepository(context: Context) {
     }
 
     /**
-     * 按起止日期（含首尾）一次扫描同时返回修正前与修正后多日汇总。
+     * 按起止日期（含首尾）一次范围查询同时返回修正前与修正后多日汇总。
+     * 将旧版 30×3=90 条逐日 SQL 压缩为 3 条范围 SQL（sessions / session_agg / corrections）。
      */
     fun summaryRangePair(
         startInclusive: LocalDate,
@@ -472,21 +473,33 @@ class JianzhiRepository(context: Context) {
         open: List<Session> = emptyList(),
     ): RangeSummaryPair {
         val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
-        val pairs = buildList {
-            var d = startInclusive
-            while (!d.isAfter(end)) {
-                add(summaryPair(d, excluded, open))
-                d = d.plusDays(1)
-            }
+        if (startInclusive == end) {
+            val single = summaryPair(startInclusive, excluded, open)
+            return RangeSummaryPair(single.raw, single.effective)
         }
-        return if (pairs.size == 1) {
-            RangeSummaryPair(pairs[0].raw, pairs[0].effective)
-        } else {
-            RangeSummaryPair(
-                raw = Aggregation.merge(pairs.map { it.raw })!!,
-                effective = Aggregation.merge(pairs.map { it.effective })!!,
-            )
+        val zone = ZoneId.systemDefault()
+        val rangeStartMs = startInclusive.atStartOfDay(zone).toInstant().toEpochMilli()
+        val rangeEndMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val allSessions = sessionsBetween(rangeStartMs, rangeEndMs) + aggregatedBetween(rangeStartMs, rangeEndMs) + open
+        val allCorrections = correctionsRange(startInclusive, end)
+
+        val rawList = ArrayList<DaySummary>()
+        val effList = ArrayList<DaySummary>()
+        var d = startInclusive
+        while (!d.isAfter(end)) {
+            val ds = d.atStartOfDay(zone).toInstant().toEpochMilli()
+            val de = d.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+            val daySessions = allSessions.filter { it.end > ds && it.start < de }
+            val raw = Aggregation.summarize(daySessions, ds, de, excluded)
+            val recs = allCorrections[d].orEmpty()
+            rawList += raw
+            effList += if (recs.isEmpty()) raw else Aggregation.applyCorrections(raw, recs)
+            d = d.plusDays(1)
         }
+        return RangeSummaryPair(
+            raw = Aggregation.merge(rawList)!!,
+            effective = Aggregation.merge(effList)!!,
+        )
     }
 
     /**
@@ -546,18 +559,24 @@ class JianzhiRepository(context: Context) {
         helper.writableDatabase.delete("corrections", "day = ?", arrayOf(day.toString()))
     }
 
-    /** v0.3.1 AI 导出：读取范围（含首尾）内每天的修正记录；无记录的日期不放进结果。 */
+    /** v0.3.1 AI 导出：单条 SQL 范围读取每天的修正记录；无记录的日期不放进结果。 */
     fun correctionsRange(
         startInclusive: LocalDate,
         endInclusive: LocalDate,
     ): Map<LocalDate, Map<String, CorrectionRecord>> = synchronized(lock) {
         val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
-        val out = LinkedHashMap<LocalDate, Map<String, CorrectionRecord>>()
-        var d = startInclusive
-        while (!d.isAfter(end)) {
-            val recs = corrections(d)
-            if (recs.isNotEmpty()) out[d] = recs
-            d = d.plusDays(1)
+        val out = LinkedHashMap<LocalDate, MutableMap<String, CorrectionRecord>>()
+        helper.readableDatabase.rawQuery(
+            "SELECT day, pkg, system_ms, original_ms, confirmed_at FROM corrections " +
+                "WHERE day >= ? AND day <= ? ORDER BY day ASC, pkg ASC",
+            arrayOf(startInclusive.toString(), end.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val day = runCatching { LocalDate.parse(c.getString(0)) }.getOrNull() ?: continue
+                val pkg = c.getString(1)
+                out.getOrPut(day) { LinkedHashMap() }[pkg] =
+                    CorrectionRecord(pkg, c.getLong(2), c.getLong(3), c.getLong(4))
+            }
         }
         out
     }
@@ -773,19 +792,40 @@ class JianzhiRepository(context: Context) {
                 }
             }
             val split = Retention.split(oldSessions, cutoff, zone)
-            for (a in split.aggregated) {
-                val pkg = a.pkg ?: ""
-                val existing = db.rawQuery(
-                    "SELECT ms FROM session_agg WHERE hour_start = ? AND kind = ? AND pkg = ?",
-                    arrayOf(a.hourStart.toString(), a.kind.name, pkg)
-                ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
-                val cv = ContentValues().apply {
-                    put("hour_start", a.hourStart)
-                    put("kind", a.kind.name)
-                    put("pkg", pkg)
-                    put("ms", existing + a.ms)
+            if (split.aggregated.isNotEmpty()) {
+                // 兼容 minSdk 29 (SQLite 3.22，无 ON CONFLICT DO UPDATE)：
+                // 单条 SELECT 预取现有聚合桶进 HashMap，再用编译 SQLiteStatement 批量 INSERT OR REPLACE，消除 N+1。
+                val minHour = split.aggregated.minOf { it.hourStart }
+                val maxHour = split.aggregated.maxOf { it.hourStart }
+                val existingMap = HashMap<Triple<Long, String, String>, Long>(split.aggregated.size)
+                db.rawQuery(
+                    "SELECT hour_start, kind, pkg, ms FROM session_agg WHERE hour_start >= ? AND hour_start <= ?",
+                    arrayOf(minHour.toString(), maxHour.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val key = Triple(c.getLong(0), c.getString(1), c.getString(2))
+                        existingMap[key] = c.getLong(3)
+                    }
                 }
-                db.insertWithOnConflict("session_agg", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                val stmt = db.compileStatement(
+                    "INSERT OR REPLACE INTO session_agg(hour_start, kind, pkg, ms) VALUES (?, ?, ?, ?)"
+                )
+                try {
+                    for (a in split.aggregated) {
+                        val pkg = a.pkg ?: ""
+                        val key = Triple(a.hourStart, a.kind.name, pkg)
+                        val totalMs = (existingMap[key] ?: 0L) + a.ms
+                        existingMap[key] = totalMs
+                        stmt.clearBindings()
+                        stmt.bindLong(1, a.hourStart)
+                        stmt.bindString(2, a.kind.name)
+                        stmt.bindString(3, pkg)
+                        stmt.bindLong(4, totalMs)
+                        stmt.executeInsert()
+                    }
+                } finally {
+                    stmt.close()
+                }
             }
             // 2) 删除完全早于截止的区间；跨越截止的区间截掉旧部分
             db.delete("sessions", "end <= ?", arrayOf(cutoff.toString()))
