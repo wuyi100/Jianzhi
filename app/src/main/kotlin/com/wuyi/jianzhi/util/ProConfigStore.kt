@@ -5,6 +5,8 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.wuyi.jianzhi.core.data.ProConfigKeys
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -18,17 +20,48 @@ class ProConfigStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    /** 读取持久化配置；存储损坏或格式非法时回退到默认（全部启用 + 默认顺序）。 */
+    /**
+     * 读取持久化配置；存储损坏或格式非法时回退到默认（全部启用 + 默认顺序）。
+     * v0.3.0：模板 JSON 仍只存开关+排序；展示层子项开关单独存在 module_children_json，
+     * 旧版本没有该字段时按子项全部启用补齐。
+     */
     fun load(): Map<String, ModuleSetting> {
-        val raw = prefs.getString(KEY_TEMPLATE, null) ?: return ProTemplate.defaultSettings()
-        return when (val result = ProTemplate.parse(raw, ProTemplate.defaultSettings())) {
+        val defaults = ProTemplate.defaultSettings()
+        val raw = prefs.getString(KEY_TEMPLATE, null) ?: return defaults
+        val base = when (val result = ProTemplate.parse(raw, defaults)) {
             is TemplateParseResult.Ok -> result.settings
-            is TemplateParseResult.Error -> ProTemplate.defaultSettings()
+            is TemplateParseResult.Error -> defaults
+        }
+        val childRaw = prefs.getString(KEY_CHILDREN, null) ?: return base
+        val childRoot = runCatching { JSONObject(childRaw) }.getOrNull() ?: return base
+        return base.mapValues { (id, setting) ->
+            val manifest = BuiltinModules.find(id)
+            if (manifest == null || manifest.children.isEmpty()) {
+                setting
+            } else {
+                val obj = childRoot.optJSONObject(id)
+                setting.copy(
+                    children = manifest.children.associate { c ->
+                        c.id to (obj?.optBoolean(c.id, setting.children[c.id] ?: true) ?: (setting.children[c.id] ?: true))
+                    },
+                )
+            }
         }
     }
 
     fun save(settings: Map<String, ModuleSetting>) {
-        prefs.edit().putString(KEY_TEMPLATE, ProTemplate.toJson(settings)).apply()
+        val normalized = ProTemplate.normalize(settings)
+        val childRoot = JSONObject()
+        for ((id, setting) in normalized) {
+            if (setting.children.isEmpty()) continue
+            val o = JSONObject()
+            setting.children.forEach { (childId, enabled) -> o.put(childId, enabled) }
+            childRoot.put(id, o)
+        }
+        prefs.edit()
+            .putString(KEY_TEMPLATE, ProTemplate.toJson(normalized))
+            .putString(KEY_CHILDREN, childRoot.toString())
+            .apply()
     }
 
     /** 导出配置模板到 下载/简知/jianzhi_pro_template_时间.json（MediaStore Downloads）。返回提示文案。 */
@@ -58,8 +91,9 @@ class ProConfigStore(context: Context) {
     }
 
     companion object {
-        private const val PREFS_NAME = "jianzhi_pro_config"
-        private const val KEY_TEMPLATE = "module_template_json"
+        private const val PREFS_NAME = ProConfigKeys.PREFS
+        private const val KEY_TEMPLATE = ProConfigKeys.KEY_TEMPLATE
+        private const val KEY_CHILDREN = ProConfigKeys.KEY_CHILDREN
         private const val MIME_JSON = "application/json"
         private const val MAX_IMPORT_BYTES = 64 * 1024
 

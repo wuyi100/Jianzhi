@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,8 +54,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 专业版「配置」页（v0.2 骨架，方案 §6 / 手册 §5）。
- * 仅管理内置模块的开关与排序，不加载外部代码、不实装 Shizuku / root / 第三方接口。
+ * 专业版「配置」页（v0.3.0 REQ-009）。
+ * 13 个内置模块的开关与排序真实联动：5 个展示层模块支持「总开关 + 子项开关」，
+ * 8 个数据源/处理层模块也允许开关，但区域上方显示风险警告；不加载外部代码。
  */
 @Composable
 fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
@@ -66,6 +68,8 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
     fun apply(next: Map<String, ModuleSetting>) {
         settings = next
         store.save(next)
+        // v0.3.0：保存后立刻同步到首页 / 设置页 / 采集服务读取的同一份配置。
+        vm.onProConfigChanged()
     }
 
     // 导入：系统文件选择器 OpenDocument → 读取 JSON → 校验 → 应用并持久化。
@@ -105,7 +109,7 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             Column(Modifier.weight(1f)) {
                 Text("配置", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "专业版 · v0.2 骨架（仅管理内置模块，不加载外部代码）",
+                    "专业版 · v0.3 模块联动（仅管理内置模块，不加载外部代码）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -160,18 +164,18 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "以上仅显示状态；v0.2 不提供第三方 / Shizuku / root 的开启入口，也不会采集这些来源的数据。",
+                "以上仅显示状态；当前版本不提供第三方 / Shizuku / root 的开启入口，也不会采集这些来源的数据。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
-        // 2. 模块管理（v0.2 骨架）
+        // 2. 模块管理（v0.3 真实联动）
         JianzhiCard {
             SectionTitle("模块管理")
             Spacer(Modifier.height(4.dp))
             Text(
-                "骨架：仅保存开关与排序，不改变当前采集行为，不加载外部代码",
+                "v0.3：模块开关真实联动。展示层模块支持「总开关 + 子项开关」；数据源/处理层模块会影响真实采集与处理，请谨慎操作。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
             )
@@ -183,6 +187,32 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             )
             Spacer(Modifier.height(4.dp))
             for (type in ModuleType.entries) {
+                if (type == ModuleType.SOURCE) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(12.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "警告：下面这 8 个数据源层与处理层模块涉及采集、聚合、对照、保留清理与厂商适配。非专业人士操作可能会导致应用无法正常使用或统计数据异常；如不确定，请保持默认开启。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
                 val ordered = ProTemplate.ordered(type, settings)
                 val active = ordered.count { settings[it.id]?.enabled == true }
                 Spacer(Modifier.height(10.dp))
@@ -201,13 +231,21 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
                 }
                 Spacer(Modifier.height(4.dp))
                 ordered.forEachIndexed { index, manifest ->
+                    val current = settings[manifest.id] ?: ModuleSetting(
+                        enabled = true,
+                        order = index,
+                        children = manifest.children.associate { it.id to true },
+                    )
                     ModuleItem(
                         manifest = manifest,
-                        setting = settings[manifest.id] ?: ModuleSetting(enabled = true, order = index),
+                        setting = current,
                         canMoveUp = index > 0,
                         canMoveDown = index < ordered.lastIndex,
                         onToggle = { enabled ->
                             apply(ProTemplate.setEnabled(settings, manifest.id, enabled))
+                        },
+                        onChildToggle = { childId, enabled ->
+                            apply(ProTemplate.setChildEnabled(settings, manifest.id, childId, enabled))
                         },
                         onMoveUp = { apply(ProTemplate.move(type, manifest.id, -1, settings)) },
                         onMoveDown = { apply(ProTemplate.move(type, manifest.id, 1, settings)) },
@@ -217,24 +255,12 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             }
         }
 
-        // 3. 展示面板（预留）
-        JianzhiCard {
-            SectionTitle("展示面板")
-            Spacer(Modifier.height(4.dp))
-            Text("首页卡片开关 / 排序", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "预留（规划中）：v0.2 暂不提供首页卡片自定义，本区块不改变首页布局；实际展示能力以应用当前版本为准。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        // 4. 配置模板
+        // 3. 配置模板
         JianzhiCard {
             SectionTitle("配置模板")
             Spacer(Modifier.height(4.dp))
             Text(
-                "导出 / 导入仅包含模块的启用状态与排序，不包含任何使用记录或时间数据。",
+                "导出 / 导入模板仍只包含模块的启用状态与排序，不含任何使用记录或时间数据；展示层子项开关保存在本机配置中，不会随模板导出覆盖。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -270,7 +296,7 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             )
         }
 
-        // 5. 专业版操作手册
+        // 4. 专业版操作手册
         JianzhiCard {
             SectionTitle("专业版操作手册")
             Spacer(Modifier.height(4.dp))
@@ -301,19 +327,21 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
             )
         }
 
-        // 6. 专业版说明
+        // 5. 专业版说明
         JianzhiCard {
             SectionTitle("专业版说明")
             Spacer(Modifier.height(4.dp))
             Text(
-                "测试阶段：以下「当前可用」为 v0.2 实际已实现的能力；「规划中」不会在 v0.2 生效。",
+                "以下「当前可用」为 v0.3.0 实际已实现的能力；「规划中」不会在当前版本生效。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
             Text("当前可用", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             listOf(
-                "模块管理骨架：内置模块启用 / 停用、上移 / 下移，本地持久化（不改变采集行为）",
+                "模块管理：13 个内置模块开关 / 上移下移真实联动，本地持久化",
+                "展示层：view.cards / view.hourly_chart / view.ranking / view.comparison_dialog / view.pro_view 支持总开关 + 子项开关",
+                "数据源/处理层：8 个模块开关影响真实采集、聚合、对照、保留清理与厂商适配（带风险警告）",
                 "配置模板：本地 JSON 导出 / 导入（下载/简知）",
                 "数据源与权限状态查看（只读）",
                 "专业版操作手册链接",
@@ -329,7 +357,7 @@ fun ConfigScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier
                 "第三方自动化 / 外部接口（Tasker / Webhook / 本地 API）",
                 "标签体系、页面识别",
                 "AI 日报 / 周报",
-                "配置模板分享、展示面板自定义",
+                "配置模板分享、配置模板纳入展示层子项开关",
             ).forEach { line ->
                 Text(
                     "· $line",
@@ -389,9 +417,18 @@ private fun ModuleItem(
     canMoveUp: Boolean,
     canMoveDown: Boolean,
     onToggle: (Boolean) -> Unit,
+    onChildToggle: (String, Boolean) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
 ) {
+    var childrenExpanded by rememberSaveable(manifest.id) { mutableStateOf(false) }
+    val childTotal = manifest.children.size
+    val childEnabled = manifest.children.count { setting.children[it.id] ?: true }
+    val statusText = when {
+        !setting.enabled -> "已停用"
+        childTotal > 0 && childEnabled < childTotal -> "部分启用（$childEnabled/$childTotal）"
+        else -> "已启用"
+    }
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -419,12 +456,60 @@ private fun ModuleItem(
             ManifestLine("输出", manifest.outputs.joinToString("；"))
             ManifestLine("配置", manifest.configSchema)
             ManifestLine("局限", manifest.limitations.joinToString("；"))
+
+            if (childTotal > 0) {
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    onClick = { childrenExpanded = !childrenExpanded },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        if (childrenExpanded) "收起子项开关（$childEnabled/$childTotal）"
+                        else "子项开关（$childEnabled/$childTotal）"
+                    )
+                }
+                if (childrenExpanded) {
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            manifest.children.forEach { child ->
+                                val checked = setting.enabled && (setting.children[child.id] ?: true)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        child.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(
+                                        checked = checked,
+                                        onCheckedChange = { enabled -> onChildToggle(child.id, enabled) },
+                                        enabled = setting.enabled,
+                                    )
+                                }
+                            }
+                            Text(
+                                "总开关会一次关闭/开启全部子项；总开关关闭时子项不可编辑。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onMoveUp, enabled = canMoveUp) { Text("上移") }
                 TextButton(onClick = onMoveDown, enabled = canMoveDown) { Text("下移") }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    if (setting.enabled) "已启用" else "已停用",
+                    statusText,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (setting.enabled) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.onSurfaceVariant,

@@ -36,6 +36,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,7 @@ import com.wuyi.jianzhi.AppViewModel
 import com.wuyi.jianzhi.UiState
 import com.wuyi.jianzhi.core.engine.AppSummary
 import com.wuyi.jianzhi.core.engine.TimeFormat
+import com.wuyi.jianzhi.util.ProTemplate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -61,10 +63,30 @@ import kotlin.math.roundToInt
 @Composable
 fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, onOpenSettings: () -> Unit) {
     val summary = state.summary
-    var showComparison by rememberSaveable { mutableStateOf(false) }
-    var showVisualization by rememberSaveable { mutableStateOf(false) }
-    var showRanking by rememberSaveable { mutableStateOf(false) }
+    val settings = state.proSettings
+
+    // v0.3.0 REQ-009：展示层 / 处理层模块开关真实联动（总开关 + 子项开关）。
+    val showTotalCard = ProTemplate.isChildEnabled(settings, "view.cards", "total")
+    val showScreenCard = ProTemplate.isChildEnabled(settings, "view.cards", "screen")
+    val showForegroundCard = ProTemplate.isChildEnabled(settings, "view.cards", "foreground")
+    val showBackgroundAudioCard = ProTemplate.isChildEnabled(settings, "view.cards", "background_audio")
+    val showHourlyUi = ProTemplate.isChildEnabled(settings, "view.hourly_chart", "hourly_chart")
+    val showRankingUi = ProTemplate.isChildEnabled(settings, "view.ranking", "ranking")
+    val showComparisonUi = ProTemplate.isChildEnabled(settings, "view.comparison_dialog", "comparison") &&
+        ProTemplate.isEnabled(settings, "processor.comparison")
+    val showProViewUi = ProTemplate.isChildEnabled(settings, "view.pro_view", "pro_view")
+    val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
+
+    var rangeDialogOpen by rememberSaveable { mutableStateOf(false) }
+    var comparisonOpen by rememberSaveable { mutableStateOf(false) }
+    var visualizationOpen by rememberSaveable { mutableStateOf(false) }
+    var rankingOpen by rememberSaveable { mutableStateOf(false) }
     var rankingOrigin by remember { mutableStateOf(TransformOrigin.Center) }
+
+    // 模块被关闭时，把对应的展开层/Dialog 状态一并收起，避免残留可交互入口。
+    LaunchedEffect(showRankingUi) { if (!showRankingUi) rankingOpen = false }
+    LaunchedEffect(showComparisonUi) { if (!showComparisonUi) comparisonOpen = false }
+    LaunchedEffect(showProViewUi) { if (!showProViewUi) visualizationOpen = false }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -76,7 +98,7 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
                 Column(Modifier.weight(1f)) {
                     Text("简知", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        state.day.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.CHINA)),
+                        rangeDisplayTitle(state),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -119,111 +141,159 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
                             }
                         }
                     }
-
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedButton(onClick = { showComparison = true }) { Text("实证对照") }
-                        Spacer(Modifier.width(8.dp))
-                        if (state.systemMinutes != null) {
+                    if (!aggregationOn) {
+                        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.errorContainer) {
                             Text(
-                                "系统数字 ${state.systemMinutes} 分钟",
+                                "聚合模块已在专业模式中停用：当前无法生成统计汇总，首页数值按 0 显示。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            )
+                        }
+                    }
+
+                    // v0.3.0 REQ-008/REQ-009：时间范围按钮在实证对照左侧；实证对照右移。
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { rangeDialogOpen = true }) { Text("时间范围") }
+                        if (showComparisonUi) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = { comparisonOpen = true }) { Text("实证对照") }
+                        }
+                    }
+                    if (showComparisonUi && state.isSingleDay && state.systemMinutes != null) {
+                        Text(
+                            "系统数字 ${state.systemMinutes} 分钟",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    val openRanking: (TransformOrigin) -> Unit = {
+                        rankingOrigin = it
+                        rankingOpen = true
+                    }
+                    val cardClickEnabled = showRankingUi && summary != null
+
+                    if (showTotalCard || showScreenCard) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (showTotalCard) {
+                                StatCard(
+                                    "总计使用",
+                                    TimeFormat.duration(summary?.totalMs ?: 0),
+                                    "前台 + 计入后台",
+                                    Modifier.weight(1f),
+                                    onClick = if (cardClickEnabled) {
+                                        { openRanking(TransformOrigin(0.25f, 0.18f)) }
+                                    } else null,
+                                )
+                            }
+                            if (showScreenCard) {
+                                StatCard(
+                                    "屏幕在线",
+                                    TimeFormat.duration(summary?.screenMs ?: 0),
+                                    "亮屏且解锁",
+                                    Modifier.weight(1f),
+                                    onClick = if (cardClickEnabled) {
+                                        { openRanking(TransformOrigin(0.75f, 0.18f)) }
+                                    } else null,
+                                )
+                            }
+                        }
+                    }
+
+                    // v0.2.2 REQ-005：原「专业视图」改名「可视化视图」；v0.3.0 可由 view.pro_view 关闭。
+                    if (showProViewUi) {
+                        OutlinedButton(onClick = { visualizationOpen = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text("可视化视图")
+                        }
+                    }
+
+                    if (showForegroundCard || showBackgroundAudioCard) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (showForegroundCard) {
+                                StatCard(
+                                    "前台应用",
+                                    TimeFormat.duration(summary?.foregroundMs ?: 0),
+                                    "已排除系统组件",
+                                    Modifier.weight(1f),
+                                    onClick = if (cardClickEnabled) {
+                                        { openRanking(TransformOrigin(0.25f, 0.52f)) }
+                                    } else null,
+                                )
+                            }
+                            if (showBackgroundAudioCard) {
+                                StatCard(
+                                    "后台音频",
+                                    TimeFormat.duration(summary?.backgroundAudioMs ?: 0),
+                                    "需通知使用权",
+                                    Modifier.weight(1f),
+                                    onClick = if (cardClickEnabled) {
+                                        { openRanking(TransformOrigin(0.75f, 0.52f)) }
+                                    } else null,
+                                )
+                            }
+                        }
+                    }
+
+                    if (showHourlyUi) {
+                        JianzhiCard {
+                            SectionTitle("24 小时分布")
+                            if (!state.isSingleDay) {
+                                Text(
+                                    "所选范围按本地小时跨天累计",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            HourlyChart(hourly = summary?.hourlyMs ?: emptyList(), modifier = Modifier.fillMaxWidth())
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                listOf("0时", "6时", "12时", "18时", "23时").forEach {
+                                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            val peak = summary?.hourlyMs?.maxOrNull() ?: 0L
+                            Text(
+                                "峰值 ${TimeFormat.duration(peak)} / 小时",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
 
-                    val openRanking: (TransformOrigin) -> Unit = {
-                        rankingOrigin = it
-                        showRanking = true
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        StatCard(
-                            "总计使用",
-                            TimeFormat.duration(summary?.totalMs ?: 0),
-                            "前台 + 计入后台",
-                            Modifier.weight(1f),
-                            onClick = { openRanking(TransformOrigin(0.25f, 0.18f)) },
-                        )
-                        StatCard(
-                            "屏幕在线",
-                            TimeFormat.duration(summary?.screenMs ?: 0),
-                            "亮屏且解锁",
-                            Modifier.weight(1f),
-                            onClick = { openRanking(TransformOrigin(0.75f, 0.18f)) },
-                        )
-                    }
-
-                    // v0.2.2 REQ-005：原「专业视图」改名「可视化视图」。
-                    OutlinedButton(onClick = { showVisualization = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text("可视化视图")
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        StatCard(
-                            "前台应用",
-                            TimeFormat.duration(summary?.foregroundMs ?: 0),
-                            "已排除系统组件",
-                            Modifier.weight(1f),
-                            onClick = { openRanking(TransformOrigin(0.25f, 0.52f)) },
-                        )
-                        StatCard(
-                            "后台音频",
-                            TimeFormat.duration(summary?.backgroundAudioMs ?: 0),
-                            "需通知使用权",
-                            Modifier.weight(1f),
-                            onClick = { openRanking(TransformOrigin(0.75f, 0.52f)) },
-                        )
-                    }
-
-                    JianzhiCard {
-                        SectionTitle("24 小时分布")
-                        Spacer(Modifier.height(8.dp))
-                        HourlyChart(hourly = summary?.hourlyMs ?: emptyList(), modifier = Modifier.fillMaxWidth())
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            listOf("0时", "6时", "12时", "18时", "23时").forEach {
-                                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        val peak = summary?.hourlyMs?.maxOrNull() ?: 0L
-                        Text(
-                            "峰值 ${TimeFormat.duration(peak)} / 小时",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
                     // v0.2.2 REQ-001：统一按「前台 + 后台音频总时长」排行；整块可点击展开完整列表。
-                    JianzhiCard(modifier = Modifier.clickable { openRanking(TransformOrigin(0.5f, 0.55f)) }) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Box(Modifier.weight(1f)) { SectionTitle("应用使用排行") }
-                            Text(
-                                "展开全部 ›",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        val apps = summary?.appSummaries ?: emptyList()
-                        if (apps.isEmpty()) {
-                            Text(
-                                "暂无数据。请确认已授予「使用情况访问」并开始记录。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            val maxMs = apps.maxOf { it.totalMs }.coerceAtLeast(1L)
-                            apps.take(8).forEach {
-                                AppUsageRow(pkg = it.pkg, ms = it.totalMs, maxMs = maxMs, kindLabel = "总时长")
+                    if (showRankingUi) {
+                        JianzhiCard(modifier = Modifier.clickable { openRanking(TransformOrigin(0.5f, 0.55f)) }) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                                Box(Modifier.weight(1f)) { SectionTitle("应用使用排行") }
+                                Text(
+                                    "展开全部 ›",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
                             }
-                        }
-                        val audio = summary?.audioApps ?: emptyList()
-                        if (audio.isNotEmpty()) {
-                            Spacer(Modifier.height(6.dp))
-                            Text("后台音频", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            val maxAudio = audio.maxOf { it.ms }.coerceAtLeast(1L)
-                            audio.take(3).forEach {
-                                AppUsageRow(pkg = it.pkg, ms = it.ms, maxMs = maxAudio, kindLabel = "后台音频")
+                            Spacer(Modifier.height(4.dp))
+                            val apps = summary?.appSummaries ?: emptyList()
+                            if (apps.isEmpty()) {
+                                Text(
+                                    "暂无数据。请确认已授予「使用情况访问」并开始记录。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                val maxMs = apps.maxOf { it.totalMs }.coerceAtLeast(1L)
+                                apps.take(8).forEach {
+                                    AppUsageRow(pkg = it.pkg, ms = it.totalMs, maxMs = maxMs, kindLabel = "总时长")
+                                }
+                            }
+                            val audio = summary?.audioApps ?: emptyList()
+                            if (audio.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text("后台音频", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val maxAudio = audio.maxOf { it.ms }.coerceAtLeast(1L)
+                                audio.take(3).forEach {
+                                    AppUsageRow(pkg = it.pkg, ms = it.ms, maxMs = maxAudio, kindLabel = "后台音频")
+                                }
                             }
                         }
                     }
@@ -238,21 +308,24 @@ fun HomeScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier, 
 
                 // 原地卡片展开：从所点卡片位置放大渐变，只覆盖内容区（不盖顶部栏与底部导航）。
                 RankingOverlayHost(
-                    visible = showRanking,
+                    visible = rankingOpen && showRankingUi,
                     origin = rankingOrigin,
                     state = state,
-                    onClose = { showRanking = false },
+                    onClose = { rankingOpen = false },
                     modifier = Modifier.matchParentSize().zIndex(2f),
                 )
             }
         }
     }
 
-    if (showComparison) {
-        ComparisonDialog(state = state, vm = vm, onDismiss = { showComparison = false })
+    if (rangeDialogOpen) {
+        DateRangeDialog(state = state, vm = vm, onDismiss = { rangeDialogOpen = false })
     }
-    if (showVisualization) {
-        VisualizationDialog(state = state, onDismiss = { showVisualization = false })
+    if (comparisonOpen && showComparisonUi) {
+        ComparisonDialog(state = state, vm = vm, onDismiss = { comparisonOpen = false })
+    }
+    if (visualizationOpen && showProViewUi) {
+        VisualizationDialog(state = state, onDismiss = { visualizationOpen = false })
     }
 }
 
@@ -348,7 +421,7 @@ private fun FullRankingList(state: UiState, onSelectApp: (String) -> Unit) {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
         Text(
-            "口径：前台时长 + 后台音频时长（排除系统组件）",
+            "范围：${rangeDisplayTitle(state)} · 口径：前台时长 + 后台音频时长（排除系统组件）",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 8.dp),
@@ -385,10 +458,10 @@ private fun AppDetailContent(state: UiState, pkg: String) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (app == null) {
-            Text("找不到该应用的今日统计。", style = MaterialTheme.typography.bodyMedium)
+            Text("找不到该应用的当前范围统计。", style = MaterialTheme.typography.bodyMedium)
             return@Column
         }
-        val today = summary ?: return@Column
+        val rangeSummary = summary ?: return@Column
 
         // 字段顺序固定（REQ-001）：图标/名称 → 前台 → 后台 → 总时长 → 占比分布 → 24 小时分布。
         AppIdentityRow(pkg = pkg)
@@ -426,7 +499,7 @@ private fun AppDetailContent(state: UiState, pkg: String) {
             ShareBar(
                 label = "占全部软件",
                 value = app.totalMs,
-                total = today.totalMs,
+                total = rangeSummary.totalMs,
                 color = MaterialTheme.colorScheme.secondary,
             )
         }
@@ -434,7 +507,7 @@ private fun AppDetailContent(state: UiState, pkg: String) {
         JianzhiCard {
             SectionTitle("24 小时分布")
             Spacer(Modifier.height(8.dp))
-            val hourly = today.appHourlyMs[pkg] ?: List(24) { 0L }
+            val hourly = rangeSummary.appHourlyMs[pkg] ?: List(24) { 0L }
             HourlyChart(hourly = hourly, modifier = Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 listOf("0时", "6时", "12时", "18时", "23时").forEach {

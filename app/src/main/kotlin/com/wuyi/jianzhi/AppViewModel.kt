@@ -9,11 +9,16 @@ import com.wuyi.jianzhi.core.collect.CollectorService
 import com.wuyi.jianzhi.core.collect.CollectorState
 import com.wuyi.jianzhi.core.collect.PermissionStatus
 import com.wuyi.jianzhi.core.collect.PermissionUtils
+import com.wuyi.jianzhi.core.collect.SystemUsage
 import com.wuyi.jianzhi.core.collect.UsageCalc
 import com.wuyi.jianzhi.core.data.AppPrefs
 import com.wuyi.jianzhi.core.data.JianzhiRepository
+import com.wuyi.jianzhi.core.engine.CorrectionRecord
 import com.wuyi.jianzhi.core.engine.DaySummary
+import com.wuyi.jianzhi.util.ModuleSetting
 import com.wuyi.jianzhi.util.Ocr
+import com.wuyi.jianzhi.util.ProConfigStore
+import com.wuyi.jianzhi.util.ProTemplate
 import com.wuyi.jianzhi.util.Updater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,13 +29,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** v0.3.0 REQ-008：时间范围上限（含首尾），与 30 天保留策略一致。 */
+const val MAX_RANGE_DAYS = 30
+
+/** 首页时间范围快捷预设；自定义可选任意起止日期。 */
+enum class RangePreset(val label: String) {
+    TODAY("今天"),
+    LAST_3_DAYS("近 3 天"),
+    LAST_7_DAYS("近 7 天"),
+    CUSTOM("自定义"),
+}
+
 data class UiState(
-    val day: LocalDate = LocalDate.now(),
+    // v0.3.0 REQ-008：首页当前展示范围（默认今天；状态只在 ViewModel 内保存，不落盘）
+    val rangeStart: LocalDate = LocalDate.now(),
+    val rangeEnd: LocalDate = LocalDate.now(),
+    val rangePreset: RangePreset = RangePreset.TODAY,
+    /** 顶部展示页的旧命名兼容：等于 rangeEnd。 */
+    /** 当前范围汇总（多日时为逐日合并结果，已应用系统修正记录） */
     val summary: DaySummary? = null,
+    /** 单日时的修正前原始实测（用于实证对照展示） */
+    val rawSummary: DaySummary? = null,
+    /** 单日时的系统修正记录（key 为包名，空字符串表示前台总量） */
+    val dayCorrections: Map<String, CorrectionRecord> = emptyMap(),
     val systemMinutes: Long? = null,
     val usageStatsMs: Long = 0L,
+    /** 系统 UsageStats 分应用前台时长（已排除系统组件/桌面） */
+    val systemApps: Map<String, Long> = emptyMap(),
     val paused: Boolean = false,
     val retentionDays: Int = 30,
     val extraExclusions: Set<String> = emptySet(),
@@ -44,25 +72,41 @@ data class UiState(
     val onboardingSeen: Boolean = false,
     val serviceRunning: Boolean = false,
     val proMode: Boolean = false,
+    /** v0.3.0 REQ-009：专业模式模块开关（首页/设置/配置页联动用） */
+    val proSettings: Map<String, ModuleSetting> = emptyMap(),
     val pendingSystemMinutes: Long? = null,
     val message: String? = null,
     val updateMessage: String? = null,
-)
+) {
+    /** 顶部展示页的旧命名兼容：等于 rangeEnd。 */
+    val day: LocalDate get() = rangeEnd
+    val rangeDays: Int get() = (ChronoUnit.DAYS.between(rangeStart, rangeEnd).toInt() + 1).coerceAtLeast(1)
+    val isSingleDay: Boolean get() = rangeStart == rangeEnd
+}
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = AppPrefs(app)
     private val repo = JianzhiRepository(app)
+    private val proStore = ProConfigStore(app)
     /** 仅 App 侧 UI 状态（不动 core 的 AppPrefs 文件） */
     private val uiPrefs = app.getSharedPreferences("jianzhi_ui_prefs", Context.MODE_PRIVATE)
-    private val usageToday = AtomicBoolean(false)
     private val startupCleanupDone = AtomicBoolean(false)
-    private var usageDay: LocalDate? = null
-    private var usageDayMs: Long = 0L
+    /** 单日系统 UsageStats 缓存：同一天不重复查询；onResume 时清空以反映新授权/新数据。 */
+    private val usageCache = HashMap<LocalDate, SystemUsage>()
+    private val usageCacheLock = Any()
 
-    private val _state = MutableStateFlow(UiState())
+    private val _state = MutableStateFlow(UiState(proSettings = proStore.load()))
     val state: StateFlow<UiState> = _state
 
     private var refreshJob: Job? = null
+
+    private data class Loaded(
+        val summary: DaySummary?,
+        val rawSummary: DaySummary?,
+        val systemMinutes: Long?,
+        val corrections: Map<String, CorrectionRecord>,
+        val systemUsage: SystemUsage,
+    )
 
     init {
         viewModelScope.launch {
@@ -71,24 +115,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
-    private fun todayStart(): Long =
-        LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-
     /**
-     * 刷新界面数据。UsageStats 自算比较耗时，每天只在首次刷新或用户手动刷新时计算一次。
+     * 刷新界面数据（当前选中的日期范围）。
+     * - summary/rawSummary 走 core 的统一范围查询；
+     * - 单日时才查询系统 UsageStats、手动系统数字与修正记录；
+     * - processor.aggregation 关闭时不生成汇总（首页显示不可用提示）；
+     * - processor.retention 关闭时跳过自动清理。
      */
-    fun refresh() {
+    fun refresh(forceUsage: Boolean = false) {
         val app = getApplication<Application>()
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
+            val snapshot = _state.value
             val today = LocalDate.now()
-            val open = CollectorState.openSessions.value
+            var start = snapshot.rangeStart
+            var end = snapshot.rangeEnd
+            if (end.isAfter(today)) end = today
+            if (start.isAfter(end)) start = end
+            val singleDay = start == end
+            val open = if (end == today) CollectorState.openSessions.value else emptyList()
             val excluded = prefs.excludedPackages().toSet()
-            val computeUsage = usageDay != today || usageToday.compareAndSet(false, true)
+            val settings = proStore.load()
+            val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
+            val retentionOn = ProTemplate.isEnabled(settings, "processor.retention")
+            if (forceUsage) synchronized(usageCacheLock) { usageCache.remove(end) }
+
             val result = withContext(Dispatchers.IO) {
                 // 方案 §4：升级后立即按 30 天清理明细（不等 6 小时任务）。
-                // 每个进程只在首次刷新（启动 / onResume）时执行一次，避免每次刷新重复清理。
-                if (startupCleanupDone.compareAndSet(false, true)) {
+                // 每个进程只在首次刷新时执行一次；retention 模块关闭时跳过。
+                if (retentionOn && startupCleanupDone.compareAndSet(false, true)) {
                     val ok = runCatching {
                         val now = System.currentTimeMillis()
                         repo.cleanup(now, prefs.retentionDays)
@@ -96,43 +151,99 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }.isSuccess
                     if (!ok) startupCleanupDone.set(false)
                 }
-                val summary = repo.summary(today, excluded, open)
-                val sys = repo.systemMinutes(today)
-                val usageMs = if (computeUsage) {
-                    val start = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-                    UsageCalc.selfCalculated(app, start, start + 86_400_000L, excluded)
+                val rawSummary = if (singleDay) repo.summary(end, excluded, open, applyCorrections = false) else null
+                val summary = if (aggregationOn) {
+                    repo.summaryRange(start, end, excluded, if (end == today) open else emptyList())
                 } else {
-                    usageDayMs
+                    null
                 }
-                Triple(summary, sys, usageMs)
+                val sys = if (singleDay) repo.systemMinutes(end) else null
+                val corrections = if (singleDay) repo.corrections(end) else emptyMap()
+                val systemUsage = if (singleDay) {
+                    val cached = synchronized(usageCacheLock) { usageCache[end] }
+                    cached ?: UsageCalc.collect(
+                        app,
+                        end.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                        end.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli(),
+                        excluded,
+                    ).also { synchronized(usageCacheLock) { usageCache[end] = it } }
+                } else {
+                    SystemUsage(0L, emptyMap())
+                }
+                Loaded(summary, rawSummary, sys, corrections, systemUsage)
             }
-            if (computeUsage) {
-                usageDay = today
-                usageDayMs = result.third
-            }
+
             _state.update { old ->
-                old.copy(
-                    day = today,
-                    summary = result.first,
-                    systemMinutes = result.second,
-                    usageStatsMs = result.third,
-                    paused = prefs.paused,
-                    retentionDays = prefs.retentionDays,
-                    extraExclusions = prefs.extraExclusions,
-                    excludedPackages = excluded,
-                    cancelledBuiltins = prefs.cancelledBuiltins,
-                    exclusionPickerSeen = uiPrefs.getBoolean(KEY_PICKER_NOTICE_SEEN, false),
-                    permissions = PermissionUtils.status(app),
-                    onboardingSeen = prefs.onboardingSeen,
-                    serviceRunning = CollectorService.running,
-                    proMode = prefs.proMode,
-                )
+                // 用户已切换范围或刷新被新请求取代时丢弃旧结果，避免旧数据覆盖新范围。
+                if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd) {
+                    old
+                } else {
+                    old.copy(
+                        rangeStart = start,
+                        rangeEnd = end,
+                        summary = result.summary,
+                        rawSummary = result.rawSummary,
+                        dayCorrections = result.corrections,
+                        systemMinutes = result.systemMinutes,
+                        usageStatsMs = result.systemUsage.totalForegroundMs,
+                        systemApps = result.systemUsage.apps,
+                        paused = prefs.paused,
+                        retentionDays = prefs.retentionDays,
+                        extraExclusions = prefs.extraExclusions,
+                        excludedPackages = excluded,
+                        cancelledBuiltins = prefs.cancelledBuiltins,
+                        exclusionPickerSeen = uiPrefs.getBoolean(KEY_PICKER_NOTICE_SEEN, false),
+                        permissions = PermissionUtils.status(app),
+                        onboardingSeen = prefs.onboardingSeen,
+                        serviceRunning = CollectorService.running,
+                        proMode = prefs.proMode,
+                        proSettings = settings,
+                    )
+                }
             }
         }
     }
 
+    // ---------- v0.3.0 REQ-008：时间范围 ----------
+
+    /** 快捷预设：今天 / 近 3 天（含今天）/ 近 7 天（含今天）。 */
+    fun setRangePreset(preset: RangePreset) {
+        val today = LocalDate.now()
+        val (start, end) = when (preset) {
+            RangePreset.TODAY -> today to today
+            RangePreset.LAST_3_DAYS -> today.minusDays(2) to today
+            RangePreset.LAST_7_DAYS -> today.minusDays(6) to today
+            RangePreset.CUSTOM -> {
+                val s = _state.value.rangeStart.coerceAtMost(today)
+                val e = _state.value.rangeEnd.coerceAtMost(today)
+                if (e.isBefore(s)) e to e else s to e
+            }
+        }
+        _state.update { it.copy(rangeStart = start, rangeEnd = end, rangePreset = preset) }
+        refresh()
+    }
+
+    /** 自定义起止日期（含首尾）；最长 MAX_RANGE_DAYS 天，不允许未来日期。 */
+    fun setCustomRange(startInclusive: LocalDate, endInclusive: LocalDate) {
+        val today = LocalDate.now()
+        var s = startInclusive.coerceAtMost(today)
+        var e = endInclusive.coerceAtMost(today)
+        if (e.isBefore(s)) {
+            val tmp = s; s = e; e = tmp
+        }
+        val span = ChronoUnit.DAYS.between(s, e).toInt() + 1
+        if (span > MAX_RANGE_DAYS) {
+            setMessage("最大支持 $MAX_RANGE_DAYS 天范围")
+            return
+        }
+        _state.update { it.copy(rangeStart = s, rangeEnd = e, rangePreset = RangePreset.CUSTOM) }
+        refresh()
+    }
+
     /** Activity onResume：刷新并自动开始采集（已完成引导且未暂停）。 */
     fun onResume() {
+        // 回到前台时清掉今天的 UsageStats 缓存，确保授权变化/新数据能及时反映。
+        synchronized(usageCacheLock) { usageCache.clear() }
         refresh()
         maybeAutoStart()
     }
@@ -171,9 +282,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         prefs.retentionDays = days
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                val now = System.currentTimeMillis()
-                repo.cleanup(now, prefs.retentionDays)
-                prefs.lastCleanupAt = System.currentTimeMillis()
+                if (ProTemplate.isEnabled(proStore.load(), "processor.retention")) {
+                    val now = System.currentTimeMillis()
+                    repo.cleanup(now, prefs.retentionDays)
+                    prefs.lastCleanupAt = System.currentTimeMillis()
+                }
             }
             refresh()
         }
@@ -184,6 +297,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (p.isEmpty()) return
         // 内置项曾被取消则重新启用；其余加入自定义排除。
         prefs.addExclusion(p)
+        synchronized(usageCacheLock) { usageCache.clear() }
         // 先立即反映到 UI（图标网格点击要即时切换），再异步刷新汇总。
         _state.update {
             it.copy(
@@ -200,6 +314,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (p.isEmpty()) return
         // 内置项取消后记入 cancelledBuiltins，仍可在列表里看到并点击加回。
         prefs.removeExclusion(p)
+        synchronized(usageCacheLock) { usageCache.clear() }
         _state.update {
             it.copy(
                 excludedPackages = prefs.excludedPackages(),
@@ -223,10 +338,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(exclusionPickerSeen = true) }
     }
 
+    // ---------- v0.3.0 BUG-003：实证对照与系统修正记录 ----------
+
+    /** 保存手动输入的厂商「屏幕使用时间」分钟数（作用于当前选中的单日）。 */
     fun saveSystemMinutes(minutes: Long) {
+        val snap = _state.value
+        if (!snap.isSingleDay) {
+            setMessage("系统数字仅支持按单日保存")
+            return
+        }
+        val day = snap.rangeEnd
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                repo.setSystemMinutes(LocalDate.now(), minutes)
+                repo.setSystemMinutes(day, minutes)
             }
             setMessage("已保存系统数字")
             refresh()
@@ -234,10 +358,70 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearSystemMinutes() {
+        val snap = _state.value
+        if (!snap.isSingleDay) return
+        val day = snap.rangeEnd
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                repo.setSystemMinutes(LocalDate.now(), null)
+                repo.setSystemMinutes(day, null)
             }
+            refresh()
+        }
+    }
+
+    /**
+     * 用系统 UsageStats（总量 + 分应用前台）覆盖当前单日的前台统计：
+     * 写入独立 corrections 表，不改 raw_events / sessions；调用前界面必须已弹确认框。
+     */
+    fun applySystemCorrection() {
+        val snap = _state.value
+        if (!snap.isSingleDay) {
+            setMessage("系统修正仅支持单日范围")
+            return
+        }
+        val day = snap.rangeEnd
+        val raw = snap.rawSummary
+        val systemTotal = snap.usageStatsMs
+        if (raw == null) {
+            setMessage("暂无可修正的实测数据")
+            return
+        }
+        if (systemTotal <= 0L) {
+            setMessage("系统 UsageStats 暂无可修正数据（可能未授权或该日无记录）")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val rawFg = raw.appSummaries.associate { it.pkg to it.foregroundMs }
+        val pkgs = rawFg.keys + snap.systemApps.keys
+        val records = LinkedHashMap<String, CorrectionRecord>()
+        records[""] = CorrectionRecord("", systemTotal, raw.foregroundMs, now)
+        for (pkg in pkgs) {
+            records[pkg] = CorrectionRecord(
+                pkg = pkg,
+                systemMs = snap.systemApps[pkg] ?: 0L,
+                originalMs = rawFg[pkg] ?: 0L,
+                confirmedAt = now,
+            )
+        }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repo.replaceCorrections(day, records)
+            }
+            setMessage("已按系统 UsageStats 修正 $day")
+            refresh()
+        }
+    }
+
+    /** 清除当前单日的系统修正记录，恢复为原始实测。 */
+    fun clearSystemCorrection() {
+        val snap = _state.value
+        if (!snap.isSingleDay) return
+        val day = snap.rangeEnd
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repo.clearCorrections(day)
+            }
+            setMessage("已恢复原始实测")
             refresh()
         }
     }
@@ -245,6 +429,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun clearAllData() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.clearAll() }
+            synchronized(usageCacheLock) { usageCache.clear() }
             setMessage("已清空本机全部数据")
             refresh()
         }
@@ -265,6 +450,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setProMode(enabled: Boolean) {
         prefs.proMode = enabled
+        refresh()
+    }
+
+    /** v0.3.0 REQ-009：配置页保存后调用，立即把模块开关同步到首页/设置页。 */
+    fun onProConfigChanged() {
+        _state.update { it.copy(proSettings = proStore.load()) }
         refresh()
     }
 

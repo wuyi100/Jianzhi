@@ -21,6 +21,19 @@ data class RawEvent(
 enum class SessionKind { SCREEN, FOREGROUND, AUDIO_BACKGROUND }
 
 /**
+ * v0.3.0 BUG-003：按日期、按应用保存的系统 UsageStats 修正记录。
+ * pkg == "" 表示当天前台总量修正；其余为单个应用前台修正。
+ * originalMs 为修正前的本应用实测值，便于恢复与对照。
+ */
+data class CorrectionRecord(
+    val pkg: String,
+    val systemMs: Long,
+    val originalMs: Long,
+    val confirmedAt: Long,
+)
+
+
+/**
  * 已闭合的时间段。SCREEN 的 pkg 为 null；FOREGROUND / AUDIO_BACKGROUND 带包名。
  */
 data class Session(

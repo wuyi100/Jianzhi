@@ -23,9 +23,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,17 +49,23 @@ import com.wuyi.jianzhi.AppViewModel
 import com.wuyi.jianzhi.UiState
 import com.wuyi.jianzhi.core.engine.Comparison
 import com.wuyi.jianzhi.core.engine.TimeFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 /**
- * 实证对照对话框（方案 §6）：首页只留小按钮，输入 / 保存 / 截图识别 / 清除 / 对比结果都在这里完成。
- * 保存后对比结果以淡入（alpha 渐显）+ 纵向展开出现，下方 UI 随结果整体下移。
+ * 实证对照对话框（方案 §6 + v0.3.0 BUG-003）：
+ * 1) 单日：自动读取系统 UsageStats（总量 + 分应用）参与对照，确认后写入独立修正记录表；
+ * 2) 厂商「屏幕使用时间」仍支持手动输入 / 截图识别；
+ * 3) 覆盖前必须展示原值/系统值对比并弹确认框，原始事件与区间明细不改，可恢复原始实测。
  */
 @Composable
 fun ComparisonDialog(state: UiState, vm: AppViewModel, onDismiss: () -> Unit) {
     val summary = state.summary
+    val singleDay = state.isSingleDay
     var systemInput by remember { mutableStateOf(state.systemMinutes?.toString() ?: "") }
-    LaunchedEffect(state.day) { systemInput = state.systemMinutes?.toString() ?: "" }
+    LaunchedEffect(state.rangeEnd, state.systemMinutes) { systemInput = state.systemMinutes?.toString() ?: "" }
     // 截图识别结果回调到对话框输入框。
     LaunchedEffect(state.pendingSystemMinutes) {
         state.pendingSystemMinutes?.let {
@@ -69,7 +77,12 @@ fun ComparisonDialog(state: UiState, vm: AppViewModel, onDismiss: () -> Unit) {
         if (uri != null) vm.recognizeScreenshot(uri)
     }
 
-    val showResult = summary != null && state.systemMinutes != null
+    var confirmOverwrite by remember { mutableStateOf(false) }
+    val showResult = singleDay && summary != null && state.systemMinutes != null
+    val hasCorrection = state.dayCorrections.isNotEmpty()
+    val rawFg = state.rawSummary?.foregroundMs ?: summary?.foregroundMs ?: 0L
+    val currentFg = summary?.foregroundMs ?: 0L
+    val systemMs = state.usageStatsMs
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -100,109 +113,235 @@ fun ComparisonDialog(state: UiState, vm: AppViewModel, onDismiss: () -> Unit) {
                         TextButton(onClick = onDismiss) { Text("关闭") }
                     }
                     Text(
-                        "用来核对系统「屏幕使用时长」与本应用实测的差异：系统数字由你自己填写或截图识别，本应用数字来自前台实测，不读取系统数据。",
+                        "自动读取系统 UsageStats（总量 + 分应用）做对照；厂商「屏幕使用时间」仍可手动填写或截图识别。系统修正只改展示/汇总口径，不删除原始记录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = systemInput,
-                            onValueChange = { v -> systemInput = v.filter { it.isDigit() }.take(5) },
-                            label = { Text("系统显示（分钟）") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick = {
-                            val m = systemInput.toLongOrNull()
-                            if (m == null) vm.setMessage("请先输入分钟数") else vm.saveSystemMinutes(m)
-                        }) { Text("保存") }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = {
-                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }) { Text("从截图识别") }
-                        if (state.systemMinutes != null) {
-                            TextButton(onClick = {
-                                vm.clearSystemMinutes()
-                                systemInput = ""
-                            }) { Text("清除") }
+                    if (!singleDay) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        ) {
+                            Text(
+                                "实证对照与系统修正仅支持单日。当前选择：${rangeDisplayTitle(state)}。\n请先在首页「时间范围」切换为单日。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            )
                         }
-                    }
-
-                    // 对比结果：alpha 渐显 + 纵向展开，下方 UI 随结果出现整体下移。
-                    AnimatedVisibility(
-                        visible = showResult,
-                        enter = fadeIn(animationSpec = tween(durationMillis = 900)) +
-                            expandVertically(animationSpec = tween(durationMillis = 500)),
-                        exit = fadeOut(animationSpec = tween(durationMillis = 200)) +
-                            shrinkVertically(animationSpec = tween(durationMillis = 200)),
-                    ) {
-                        if (summary != null && state.systemMinutes != null) {
-                            val systemMs = state.systemMinutes * 60_000L
-                            val measured = summary.foregroundMs
-                            val diff = measured - systemMs
-                            val cmp = Comparison.compare(systemMs, summary)
-                            Column {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-                                Spacer(Modifier.height(8.dp))
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    listOf("本应用实测", "系统数字", "差值").forEach {
+                    } else {
+                        // ---- 系统 UsageStats（自动） + 修正记录 ----
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                Text("系统 UsageStats · ${state.rangeEnd}", style = MaterialTheme.typography.titleSmall)
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    if (systemMs > 0L) "前台总量：${TimeFormat.duration(systemMs)}"
+                                    else "前台总量：暂无数据（请确认已开启「使用情况访问」，或该日无系统记录）",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (state.systemApps.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "系统侧应用 Top ${minOf(3, state.systemApps.size)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    state.systemApps.entries.take(3).forEach { (pkg, ms) ->
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                rememberAppLabel(pkg),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(TimeFormat.duration(ms), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                if (hasCorrection) {
+                                    val confirmedAt = state.dayCorrections[""]?.confirmedAt
+                                        ?: state.dayCorrections.values.firstOrNull()?.confirmedAt
+                                    val timeText = confirmedAt?.let {
+                                        SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(it))
+                                    }
+                                    Text(
+                                        "已应用系统修正：原始实测 ${TimeFormat.duration(rawFg)} → 当前前台 ${TimeFormat.duration(currentFg)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    if (timeText != null) {
                                         Text(
-                                            it,
-                                            style = MaterialTheme.typography.labelMedium,
+                                            "修正确认时间：$timeText（按日期/应用存入修正记录表）",
+                                            style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                }
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    TextButton(onClick = { vm.clearSystemCorrection() }) { Text("恢复原始实测") }
+                                } else {
                                     Text(
-                                        TimeFormat.duration(measured),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        TimeFormat.duration(systemMs),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        (if (diff >= 0) "+" else "-") + TimeFormat.duration(abs(diff)),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (diff >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-                                cmp.lines.forEach { line ->
-                                    Text(
-                                        "· $line",
+                                        "原始实测前台：${TimeFormat.duration(rawFg)}；系统 UsageStats：${if (systemMs > 0L) TimeFormat.duration(systemMs) else "—"}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
                         }
-                    }
 
-                    if (summary != null && state.systemMinutes == null) {
+                        Button(
+                            onClick = { confirmOverwrite = true },
+                            enabled = summary != null && rawFg >= 0L && systemMs > 0L && state.rawSummary != null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (hasCorrection) "重新用系统数据覆盖" else "用系统数据修正")
+                        }
+                        if (systemMs <= 0L) {
+                            Text(
+                                "系统 UsageStats 为 0 时不能覆盖；若刚开启权限，请切回首页/重新打开本窗口刷新。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+                        // ---- 厂商屏幕使用时间（手动 / OCR） ----
                         Text(
-                            "保存系统数字后显示差值与可能原因。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            "厂商「屏幕使用时间」（手动 / 截图识别）",
+                            style = MaterialTheme.typography.titleSmall,
                         )
-                    }
-                    if (summary != null && state.usageStatsMs > 0) {
-                        Text(
-                            "UsageStats 自算：${TimeFormat.duration(state.usageStatsMs)}（与前台实测差 ${TimeFormat.duration(abs(state.usageStatsMs - summary.foregroundMs))}）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = systemInput,
+                                onValueChange = { v -> systemInput = v.filter { it.isDigit() }.take(5) },
+                                label = { Text("系统显示（分钟）") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Button(onClick = {
+                                val m = systemInput.toLongOrNull()
+                                if (m == null) vm.setMessage("请先输入分钟数") else vm.saveSystemMinutes(m)
+                            }) { Text("保存") }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = {
+                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            }) { Text("从截图识别") }
+                            if (state.systemMinutes != null) {
+                                TextButton(onClick = {
+                                    vm.clearSystemMinutes()
+                                    systemInput = ""
+                                }) { Text("清除") }
+                            }
+                        }
+
+                        // 手动系统数字对比结果：alpha 渐显 + 纵向展开。
+                        AnimatedVisibility(
+                            visible = showResult,
+                            enter = fadeIn(animationSpec = tween(durationMillis = 900)) +
+                                expandVertically(animationSpec = tween(durationMillis = 500)),
+                            exit = fadeOut(animationSpec = tween(durationMillis = 200)) +
+                                shrinkVertically(animationSpec = tween(durationMillis = 200)),
+                        ) {
+                            if (summary != null && state.systemMinutes != null) {
+                                val vendorMs = state.systemMinutes * 60_000L
+                                val measured = summary.foregroundMs
+                                val diff = measured - vendorMs
+                                val cmp = Comparison.compare(vendorMs, summary)
+                                Column {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        listOf("当前前台显示", "厂商系统数字", "差值").forEach {
+                                            Text(
+                                                it,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            TimeFormat.duration(measured),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            TimeFormat.duration(vendorMs),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            (if (diff >= 0) "+" else "-") + TimeFormat.duration(abs(diff)),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (diff >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                    Spacer(Modifier.height(6.dp))
+                                    cmp.lines.forEach { line ->
+                                        Text(
+                                            "· $line",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (summary != null && state.systemMinutes == null) {
+                            Text(
+                                "保存厂商系统数字后显示差值与可能原因。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (summary != null && state.usageStatsMs > 0) {
+                            Text(
+                                "系统 UsageStats 与当前前台显示差：${TimeFormat.duration(abs(state.usageStatsMs - summary.foregroundMs))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (confirmOverwrite && singleDay) {
+        AlertDialog(
+            onDismissRequest = { confirmOverwrite = false },
+            title = { Text("确认用系统数据覆盖？") },
+            text = {
+                Column {
+                    Text("日期：${state.rangeEnd}")
+                    Spacer(Modifier.height(6.dp))
+                    Text("前台总量：原始实测 ${TimeFormat.duration(rawFg)} → 系统 UsageStats ${TimeFormat.duration(systemMs)}")
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "应用排行等前台数据也会按系统分应用列表覆盖（系统侧无记录的应用按 0 计）；后台音频时长不变。"
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text("不会删除原始事件与已闭合记录，之后可在本窗口点「恢复原始实测」。")
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmOverwrite = false
+                    vm.applySystemCorrection()
+                }) { Text("确认覆盖") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmOverwrite = false }) { Text("取消") }
+            },
+        )
     }
 }

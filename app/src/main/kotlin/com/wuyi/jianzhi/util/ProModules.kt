@@ -16,7 +16,10 @@ enum class ModuleType(val key: String, val label: String) {
     }
 }
 
-/** 模块 manifest（方案 §3.3 / 手册 §2）。v0.2 只管理内置模块，不加载外部代码。 */
+/** 展示层可单独开关的子项（v0.3.0 REQ-009）。 */
+data class ModuleChild(val id: String, val label: String)
+
+/** 模块 manifest（方案 §3.3 / 手册 §2）。v0.3 只管理内置模块，不加载外部代码。 */
 data class ModuleManifest(
     val id: String,
     val name: String,
@@ -27,14 +30,15 @@ data class ModuleManifest(
     val outputs: List<String>,
     val configSchema: String,
     val limitations: List<String>,
+    val children: List<ModuleChild> = emptyList(),
     val origin: String = BuiltinModules.ORIGIN,
 )
 
-/** v0.2 首批内置模块清单。字段与 scheme §3.3 的 manifest 约定一致。 */
+/** 内置模块清单。字段与 scheme §3.3 的 manifest 约定一致。 */
 object BuiltinModules {
     const val ORIGIN = "builtin"
-    private const val VERSION = "1.0.0"
-    private const val CONFIG_SCHEMA = "enable: boolean；order: number（v0.2 仅保存开关与排序）"
+    private const val VERSION = "1.1.0"
+    private const val CONFIG_SCHEMA = "enable: boolean；order: number；children: map（v0.3 开关真实联动）"
     private const val NO_PERMISSION = "无（内部模块）"
 
     val ALL: List<ModuleManifest> = listOf(
@@ -93,7 +97,7 @@ object BuiltinModules {
             inputs = listOf("区间明细 sessions"),
             outputs = listOf("session_agg（按本地小时 + 类型 + 包名）", "DaySummary"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("只按本地小时聚合，不保留页面原文"),
+            limitations = listOf("只按本地小时聚合，不保留页面原文", "关闭后首页统计显示不可用"),
         ),
         ModuleManifest(
             id = "processor.comparison",
@@ -101,10 +105,10 @@ object BuiltinModules {
             version = VERSION,
             type = ModuleType.PROCESSOR,
             requiredPermissions = listOf(NO_PERMISSION),
-            inputs = listOf("本应用实测", "系统数字（手动输入 / 截图 OCR）", "排除名单"),
+            inputs = listOf("本应用实测", "系统 UsageStats（自动读取）", "系统数字（手动输入 / 截图 OCR）", "排除名单"),
             outputs = listOf("实证对照结果（本应用实测 / 系统数字 / 差值）"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("系统数字需手动输入或本机 OCR", "不同系统统计口径可能不同"),
+            limitations = listOf("系统 UsageStats 自动读取，可确认覆盖修正", "厂商屏幕使用时间仍需手动输入 / 本机 OCR", "不同系统统计口径可能不同"),
         ),
         ModuleManifest(
             id = "processor.retention",
@@ -115,7 +119,7 @@ object BuiltinModules {
             inputs = listOf("raw_events", "sessions"),
             outputs = listOf("session_agg", "system_numbers"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("明细最长 30 天硬上限", "每 6 小时清理一次", "聚合摘要与系统数字长期保留"),
+            limitations = listOf("明细最长 30 天硬上限", "每 6 小时清理一次", "聚合摘要与系统数字长期保留", "关闭后跳过自动清理"),
         ),
         ModuleManifest(
             id = "processor.oem_adaptation",
@@ -143,7 +147,13 @@ object BuiltinModules {
             inputs = listOf("DaySummary（totalMs / screenMs / foregroundMs / backgroundAudioMs）"),
             outputs = listOf("首页四卡片"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("v0.2 仅保存开关与排序，不改变首页展示"),
+            limitations = listOf("总开关关闭时隐藏全部四张卡片", "支持逐个卡片子项开关"),
+            children = listOf(
+                ModuleChild("total", "总计使用"),
+                ModuleChild("screen", "屏幕在线"),
+                ModuleChild("foreground", "前台应用"),
+                ModuleChild("background_audio", "后台音频"),
+            ),
         ),
         ModuleManifest(
             id = "view.hourly_chart",
@@ -154,7 +164,8 @@ object BuiltinModules {
             inputs = listOf("DaySummary.hourlyMs"),
             outputs = listOf("24 小时分布柱状图"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("按本地小时聚合"),
+            limitations = listOf("按本地小时聚合", "关闭后隐藏首页 24 小时分布卡"),
+            children = listOf(ModuleChild("hourly_chart", "24 小时分布")),
         ),
         ModuleManifest(
             id = "view.ranking",
@@ -165,7 +176,8 @@ object BuiltinModules {
             inputs = listOf("DaySummary.appSummaries", "DaySummary.audioApps"),
             outputs = listOf("统一应用使用排行", "完整应用排行", "单应用详情"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("首页预览前 8 个应用", "完整列表按总时长（前台 + 后台音频）降序", "已排除系统组件与推送保活通道"),
+            limitations = listOf("首页预览前 8 个应用", "完整列表按总时长（前台 + 后台音频）降序", "已排除系统组件与推送保活通道", "关闭后隐藏排行卡并禁用卡片跳转"),
+            children = listOf(ModuleChild("ranking", "应用使用排行")),
         ),
         ModuleManifest(
             id = "view.comparison_dialog",
@@ -173,10 +185,11 @@ object BuiltinModules {
             version = VERSION,
             type = ModuleType.VIEW,
             requiredPermissions = listOf(NO_PERMISSION),
-            inputs = listOf("本应用实测", "系统数字"),
+            inputs = listOf("本应用实测", "系统 UsageStats", "系统数字"),
             outputs = listOf("实证对照对话框"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("系统数字需手动输入或截图识别"),
+            limitations = listOf("自动读取系统 UsageStats", "厂商屏幕使用时间仍需手动输入或截图识别", "关闭后隐藏首页实证对照入口"),
+            children = listOf(ModuleChild("comparison", "实证对照入口")),
         ),
         ModuleManifest(
             id = "view.pro_view",
@@ -194,7 +207,8 @@ object BuiltinModules {
             ),
             outputs = listOf("可视化视图对话框（占比 / 时间线 / 折线图 / 柱状图）", "数据底部弹层"),
             configSchema = CONFIG_SCHEMA,
-            limitations = listOf("简洁版与专业版均可用，不依赖专业版开关", "保留旧模块 id 以兼容既有配置模板"),
+            limitations = listOf("简洁版与专业版均可用，不依赖专业版入口", "关闭后隐藏首页可视化视图入口", "保留旧模块 id 以兼容既有配置模板"),
+            children = listOf(ModuleChild("pro_view", "可视化视图入口")),
         ),
     )
 
@@ -207,8 +221,15 @@ object BuiltinModules {
         byType(type).indexOfFirst { it.id == id }.coerceAtLeast(0)
 }
 
-/** 单个模块的持久化配置：启用状态 + 层内排序（数值越小越靠前）。 */
-data class ModuleSetting(val enabled: Boolean, val order: Int)
+/**
+ * 单个模块的持久化配置：启用状态 + 层内排序（数值越小越靠前）+ 子项开关。
+ * children 只对含子项的展示层模块有意义；旧配置缺少 children 时按全部启用补齐。
+ */
+data class ModuleSetting(
+    val enabled: Boolean,
+    val order: Int,
+    val children: Map<String, Boolean> = emptyMap(),
+)
 
 sealed class TemplateParseResult {
     data class Ok(
@@ -236,7 +257,11 @@ object ProTemplate {
         val out = LinkedHashMap<String, ModuleSetting>()
         for (type in ModuleType.entries) {
             BuiltinModules.byType(type).forEachIndexed { index, m ->
-                out[m.id] = ModuleSetting(enabled = true, order = index)
+                out[m.id] = ModuleSetting(
+                    enabled = true,
+                    order = index,
+                    children = m.children.associate { it.id to true },
+                )
             }
         }
         return out
@@ -257,9 +282,17 @@ object ProTemplate {
                 compareBy({ settings[it.value.id]?.order ?: Int.MAX_VALUE }, { it.index }),
             )
             ordered.forEachIndexed { index, entry ->
-                val id = entry.value.id
-                val old = settings[id] ?: ModuleSetting(enabled = true, order = index)
-                result[id] = old.copy(order = index)
+                val m = entry.value
+                val id = m.id
+                val old = settings[id] ?: ModuleSetting(
+                    enabled = true,
+                    order = index,
+                    children = m.children.associate { it.id to true },
+                )
+                val children = if (m.children.isEmpty()) emptyMap() else m.children.associate { c ->
+                    c.id to (old.children[c.id] ?: true)
+                }
+                result[id] = old.copy(order = index, children = children)
             }
         }
         val out = LinkedHashMap<String, ModuleSetting>()
@@ -291,12 +324,50 @@ object ProTemplate {
         return next
     }
 
+    /**
+     * 总开关：开启/关闭模块时，若有子项则同步把所有子项设为相同状态，
+     * 这样总开关关掉后重开不会出现「部分子项仍关闭」的歧义。
+     */
     fun setEnabled(settings: Map<String, ModuleSetting>, id: String, enabled: Boolean): Map<String, ModuleSetting> {
         val manifest = BuiltinModules.find(id) ?: return settings
         val next = settings.toMutableMap()
-        val old = next[id] ?: ModuleSetting(enabled = true, order = BuiltinModules.defaultOrder(manifest.type, id))
-        next[id] = old.copy(enabled = enabled)
+        val old = next[id] ?: ModuleSetting(
+            enabled = true,
+            order = BuiltinModules.defaultOrder(manifest.type, id),
+            children = manifest.children.associate { it.id to true },
+        )
+        val children = if (manifest.children.isEmpty()) old.children
+        else manifest.children.associate { it.id to enabled }
+        next[id] = old.copy(enabled = enabled, children = children)
         return next
+    }
+
+    /** 子项开关：只改单个子项；若模块总开关关闭，子项选择保留但实际仍不可见。 */
+    fun setChildEnabled(
+        settings: Map<String, ModuleSetting>,
+        id: String,
+        childId: String,
+        enabled: Boolean,
+    ): Map<String, ModuleSetting> {
+        val manifest = BuiltinModules.find(id) ?: return settings
+        if (manifest.children.none { it.id == childId }) return settings
+        val next = settings.toMutableMap()
+        val old = next[id] ?: defaultSettings()[id] ?: return settings
+        val children = manifest.children.associate { c ->
+            c.id to if (c.id == childId) enabled else (old.children[c.id] ?: true)
+        }
+        next[id] = old.copy(children = children)
+        return next
+    }
+
+    /** 模块是否启用（缺省视为启用）。 */
+    fun isEnabled(settings: Map<String, ModuleSetting>, id: String): Boolean = settings[id]?.enabled ?: true
+
+    /** 模块总开关 + 子项都启用时返回 true（用于首页展示联动）。 */
+    fun isChildEnabled(settings: Map<String, ModuleSetting>, id: String, childId: String): Boolean {
+        val s = settings[id] ?: return true
+        if (!s.enabled) return false
+        return s.children[childId] ?: true
     }
 
     fun enabledCount(settings: Map<String, ModuleSetting>): Int = settings.values.count { it.enabled }
@@ -377,7 +448,8 @@ object ProTemplate {
             if (builtin.type != type) {
                 return TemplateParseResult.Error("模块 $id 的 type 与内置定义不一致")
             }
-            imported[id] = ModuleSetting(enabled = enabledValue, order = order)
+            val keptChildren = current[id]?.children ?: builtin.children.associate { it.id to true }
+            imported[id] = ModuleSetting(enabled = enabledValue, order = order, children = keptChildren)
         }
 
         val merged = current.toMutableMap()

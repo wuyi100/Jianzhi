@@ -39,6 +39,7 @@ import com.wuyi.jianzhi.core.collect.PermissionUtils
 import com.wuyi.jianzhi.core.collect.oem.DeviceIdentityReader
 import com.wuyi.jianzhi.core.engine.DefaultExclusions
 import com.wuyi.jianzhi.core.engine.oem.OemAdapterRegistry
+import com.wuyi.jianzhi.util.ProTemplate
 
 @Composable
 fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifier) {
@@ -48,6 +49,8 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
     var showPicker by rememberSaveable { mutableStateOf(false) }
     var showOemGuide by rememberSaveable { mutableStateOf(false) }
     val oemGuide = OemAdapterRegistry.adapterFor(DeviceIdentityReader.read()).guide()
+    // v0.3.0 REQ-009：processor.oem_adaptation 关闭时停用厂商后台适配入口。
+    val oemEnabled = ProTemplate.isEnabled(state.proSettings, "processor.oem_adaptation")
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         vm.refresh()
     }
@@ -109,10 +112,19 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                OutlinedButton(onClick = { showOemGuide = true }) { Text("查看引导") }
+                if (oemEnabled) {
+                    OutlinedButton(onClick = { showOemGuide = true }) { Text("查看引导") }
+                } else {
+                    Text(
+                        "已停用",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
             Text(
-                "检测标准权限，并按厂商分支显示自启动 / 后台活动说明与跳转入口。",
+                if (oemEnabled) "检测标准权限，并按厂商分支显示自启动 / 后台活动说明与跳转入口。"
+                else "已在专业模式配置中停用「厂商后台适配」模块；重新开启后恢复引导入口。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp),
@@ -161,7 +173,7 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
             Spacer(Modifier.height(8.dp))
             Text("清空数据", style = MaterialTheme.typography.titleSmall)
             Text(
-                "删除本机全部原始事件、已闭合记录和系统数字，不可恢复。",
+                "删除本机全部原始事件、已闭合记录、系统修正记录和系统数字，不可恢复。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -242,7 +254,7 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
         AlertDialog(
             onDismissRequest = { showClear = false },
             title = { Text("清空全部数据？") },
-            text = { Text("将删除本机全部原始事件、已闭合记录、统计数字和系统数字，且不可恢复。设置与排除名单保留。") },
+            text = { Text("将删除本机全部原始事件、已闭合记录、统计数字、系统修正记录和系统数字，且不可恢复。设置与排除名单保留。") },
             confirmButton = {
                 Button(onClick = {
                     showClear = false
@@ -259,7 +271,7 @@ fun SettingsScreen(state: UiState, vm: AppViewModel, modifier: Modifier = Modifi
         ExclusionPicker(state = state, vm = vm, onDismiss = { showPicker = false })
     }
 
-    if (showOemGuide) {
+    if (showOemGuide && oemEnabled) {
         OemGuideDialog(
             state = state,
             onDismiss = { showOemGuide = false },

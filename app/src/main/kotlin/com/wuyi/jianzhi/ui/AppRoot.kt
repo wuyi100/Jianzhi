@@ -29,13 +29,14 @@ import com.wuyi.jianzhi.AppViewModel
 
 /**
  * 底部导航（方案 §6 / 手册 §4）：
- * - 简洁版：设置（左）/ 今天（中）/ 关于（右）
- * - 专业版：设置 / 今天 / 配置 / 关于
- * 专业版开关只控制「配置」入口是否出现；关闭时若正停在配置页，安全退回今天。
+ * - 简洁版：设置（左）/ 显示内容（中）/ 关于（右）
+ * - 专业版：设置 / 显示内容 / 配置 / 关于
+ * 专业版开关只控制「配置」入口是否出现；关闭时若正停在配置页，安全退回显示内容。
+ * v0.3.0 REQ-008：原「今天」改名「显示内容」，避免首页查看历史范围时名称误导。
  */
 private enum class RootTab(val label: String, val icon: ImageVector, val proOnly: Boolean = false) {
     Settings("设置", Icons.Default.Settings),
-    Today("今天", Icons.Default.DateRange),
+    Content("显示内容", Icons.Default.DateRange),
     Config("配置", Icons.Default.Build, proOnly = true),
     About("关于", Icons.Default.Info),
 }
@@ -43,18 +44,18 @@ private enum class RootTab(val label: String, val icon: ImageVector, val proOnly
 @Composable
 fun AppRoot(vm: AppViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
-    var selectedTabName by rememberSaveable { mutableStateOf(RootTab.Today.name) }
+    var selectedTabName by rememberSaveable { mutableStateOf(RootTab.Content.name) }
     val context = LocalContext.current
 
     val visibleTabs = if (state.proMode) RootTab.entries else RootTab.entries.filter { !it.proOnly }
     // 兼容异常/旧版保存值：无法识别时回到今天，不崩溃。
-    val requestedTab = RootTab.entries.firstOrNull { it.name == selectedTabName } ?: RootTab.Today
+    val requestedTab = RootTab.entries.firstOrNull { it.name == selectedTabName } ?: RootTab.Content
     // 安全兜底：专业版关闭时配置页不可见，直接按今天渲染，避免空白或崩溃。
-    val tab = if (requestedTab == RootTab.Config && !state.proMode) RootTab.Today else requestedTab
+    val tab = if (requestedTab == RootTab.Config && !state.proMode) RootTab.Content else requestedTab
 
     LaunchedEffect(state.proMode) {
         if (selectedTabName == RootTab.Config.name && !state.proMode) {
-            selectedTabName = RootTab.Today.name
+            selectedTabName = RootTab.Content.name
         }
     }
 
@@ -104,7 +105,7 @@ fun AppRoot(vm: AppViewModel) {
     ) { padding ->
         when (tab) {
             RootTab.Settings -> SettingsScreen(state, vm, Modifier.padding(padding))
-            RootTab.Today -> HomeScreen(
+            RootTab.Content -> HomeScreen(
                 state,
                 vm,
                 Modifier.padding(padding),

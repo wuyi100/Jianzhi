@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.wuyi.jianzhi.core.data.AppPrefs
 import com.wuyi.jianzhi.core.data.JianzhiRepository
+import com.wuyi.jianzhi.core.data.ProRuntimeConfig
 import com.wuyi.jianzhi.core.engine.AudioMachine
 import com.wuyi.jianzhi.core.engine.AudioState
 import com.wuyi.jianzhi.core.engine.Session
@@ -41,6 +42,7 @@ class CollectorService : Service() {
     private lateinit var repo: JianzhiRepository
     private lateinit var usage: UsageCollector
     private lateinit var media: MediaCollector
+    private lateinit var proConfig: ProRuntimeConfig
 
     private var machine = TimelineMachine()
     private var audio = AudioMachine()
@@ -56,6 +58,7 @@ class CollectorService : Service() {
         repo = JianzhiRepository(this)
         usage = UsageCollector(this)
         media = MediaCollector(this)
+        proConfig = ProRuntimeConfig(this)
         createChannel()
     }
 
@@ -78,14 +81,21 @@ class CollectorService : Service() {
     private fun initState() {
         synchronized(lock) {
             val now = System.currentTimeMillis()
-            if (prefs.freshStart) {
+            // v0.3.0 REQ-009：数据源/处理层模块开关真实联动。
+            // source.usage_stats 或 processor.timeline 任一关闭时，停止 UsageEvents 轮询与写入。
+            if (!usageActive()) {
+                machine = TimelineMachine()
+                audio = if (mediaActive()) AudioMachine(AudioState.decode(prefs.audioState)) else AudioMachine()
+                audio.rebase(now)
+                lastEventTs = now
+            } else if (prefs.freshStart) {
                 // 首次安装 / 用户暂停后恢复：dry-run 回放系统最近 24h 事件恢复当前状态（不写库），
                 // 未闭合段从 now 重新计时，避免把暂停期间的空白算进去。
                 val temp = TimelineMachine()
                 val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
                 for (e in events) temp.onEvent(e)
                 machine = temp
-                audio = AudioMachine()
+                audio = if (mediaActive()) AudioMachine() else AudioMachine()
                 machine.rebase(now)
                 audio.rebase(now)
                 lastEventTs = now
@@ -95,7 +105,7 @@ class CollectorService : Service() {
                 // 从上次持久化的状态与 lastEventTs 回放缺失的 UsageEvents 并写库，
                 // 不再静默丢弃后台期间的时段。音频没有历史采样，只能从 now 重新开始。
                 machine = TimelineMachine(TimelineState.decode(prefs.timelineState))
-                audio = AudioMachine(AudioState.decode(prefs.audioState))
+                audio = if (mediaActive()) AudioMachine(AudioState.decode(prefs.audioState)) else AudioMachine()
                 val savedLast = prefs.lastEventTs
                 val from = if (savedLast > 0L && now - savedLast <= REBUILD_WINDOW_MS) {
                     savedLast
@@ -142,29 +152,53 @@ class CollectorService : Service() {
         synchronized(lock) {
             val now = System.currentTimeMillis()
 
-            val events = usage.pollEvents(lastEventTs, now)
-            if (events.isNotEmpty()) {
-                repo.ingest(events)
-                val closed = ArrayList<Session>()
-                for (e in events) closed += machine.onEvent(e)
-                repo.storeSessions(closed)
-                lastEventTs = maxOf(lastEventTs, events.maxOf { it.ts })
+            if (!usageActive()) {
+                // 关闭 UsageStats 采集 / 时间轴处理：清空时间轴状态，窗口校正降级为无前台信息。
+                machine = TimelineMachine()
+                lastEventTs = now
+            } else {
+                val events = usage.pollEvents(lastEventTs, now)
+                if (events.isNotEmpty()) {
+                    repo.ingest(events)
+                    val closed = ArrayList<Session>()
+                    for (e in events) closed += machine.onEvent(e)
+                    repo.storeSessions(closed)
+                    lastEventTs = maxOf(lastEventTs, events.maxOf { it.ts })
+                }
             }
 
-            val playing = media.playingPackage()
-            val fg = if (machine.state.unlocked) machine.state.fgPkg else null
-            val audioClosed = audio.sample(playing, fg, now)
+            val audioClosed = if (mediaActive()) {
+                val playing = media.playingPackage()
+                val fg = if (machine.state.unlocked) machine.state.fgPkg else null
+                audio.sample(playing, fg, now)
+            } else {
+                // 关闭媒体采集：结束未闭合音频段，重置音频状态机。
+                val closed = audio.flush(now)
+                audio = AudioMachine()
+                closed
+            }
             repo.storeSessions(audioClosed)
 
             CollectorState.updateOpen(machine.openSessions(now) + audio.openSessions(now))
             persistState()
 
-            if (now - prefs.lastCleanupAt > CLEANUP_INTERVAL_MS) {
-        repo.cleanup(now, prefs.retentionDays)
+            // processor.retention 关闭时跳过按保留策略的清理；显式清空数据仍可用。
+            if (retentionActive() && now - prefs.lastCleanupAt > CLEANUP_INTERVAL_MS) {
+                repo.cleanup(now, prefs.retentionDays)
                 prefs.lastCleanupAt = now
             }
         }
     }
+
+    private fun usageActive(): Boolean =
+        proConfig.isModuleEnabled("source.usage_stats") &&
+            proConfig.isModuleEnabled("processor.timeline")
+
+    private fun mediaActive(): Boolean =
+        proConfig.isModuleEnabled("source.media_session")
+
+    private fun retentionActive(): Boolean =
+        proConfig.isModuleEnabled("processor.retention")
 
     private fun persistState() {
         prefs.timelineState = machine.state.encode()

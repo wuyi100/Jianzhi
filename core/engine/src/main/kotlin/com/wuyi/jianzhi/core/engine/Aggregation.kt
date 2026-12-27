@@ -154,21 +154,113 @@ object Aggregation {
         )
     }
 
-    /** 把 [a, b) 区间按小时桶切分；超出 24 的部分忽略。 */
+    /**
+     * 把 [a, b) 区间按小时桶切分。v0.3.0：支持跨多天范围，
+     * 按本地时钟小时（0..23）跨天汇总，多个日期的同一小时累加到同一个桶。
+     */
     private fun distribute(buckets: LongArray, a: Long, b: Long, dayStart: Long) {
-        var t = a
+        var t = maxOf(a, dayStart)
         while (t < b) {
-            val idx = ((t - dayStart) / HOUR_MS).toInt()
-            if (idx < 0) {
-                t = dayStart
-                continue
-            }
-            if (idx > 23) break
-            val bucketEnd = dayStart + (idx + 1) * HOUR_MS
-            val e = minOf(b, bucketEnd)
+            val hourOffset = (t - dayStart) / HOUR_MS
+            val idx = (hourOffset % 24).toInt().let { if (it < 0) it + 24 else it }
+            val bucketStart = dayStart + hourOffset * HOUR_MS
+            val e = minOf(b, bucketStart + HOUR_MS)
+            if (e <= t) break
             buckets[idx] += e - t
             t = e
         }
+    }
+
+    /**
+     * v0.3.0 REQ-008：把按天聚好的 DaySummary 合并为一个多日汇总。
+     * hourlyMs / hourlyScreenMs 按小时跨天累加（0..23 时钟小时桶）。
+     */
+    fun merge(summaries: List<DaySummary>): DaySummary? {
+        if (summaries.isEmpty()) return null
+        val first = summaries.first()
+        val hourly = LongArray(24)
+        val hourlyScreen = LongArray(24)
+        val fg = HashMap<String, Long>()
+        val audio = HashMap<String, Long>()
+        val appHourly = HashMap<String, LongArray>()
+        var screen = 0L
+        var foreground = 0L
+        var backgroundAudio = 0L
+        var excluded = 0L
+        for (s in summaries) {
+            screen += s.screenMs
+            foreground += s.foregroundMs
+            backgroundAudio += s.backgroundAudioMs
+            excluded += s.excludedForegroundMs
+            for (i in 0 until 24) {
+                hourly[i] += s.hourlyMs.getOrElse(i) { 0L }
+                hourlyScreen[i] += s.hourlyScreenMs.getOrElse(i) { 0L }
+            }
+            for (a in s.appSummaries) {
+                fg[a.pkg] = (fg[a.pkg] ?: 0L) + a.foregroundMs
+                audio[a.pkg] = (audio[a.pkg] ?: 0L) + a.backgroundAudioMs
+                val target = appHourly.getOrPut(a.pkg) { LongArray(24) }
+                val src = s.appHourlyMs[a.pkg]
+                if (src != null) for (i in 0 until minOf(24, src.size)) target[i] += src[i]
+            }
+        }
+        val allPkgs = fg.keys + audio.keys
+        val appSummaries = allPkgs.map { pkg ->
+            AppSummary(pkg, fg[pkg] ?: 0L, audio[pkg] ?: 0L)
+        }.sortedByDescending { it.totalMs }
+        return DaySummary(
+            dayStart = first.dayStart,
+            dayEnd = summaries.last().dayEnd,
+            screenMs = screen,
+            foregroundMs = foreground,
+            backgroundAudioMs = backgroundAudio,
+            totalMs = foreground + backgroundAudio,
+            hourlyMs = hourly.toList(),
+            hourlyScreenMs = hourlyScreen.toList(),
+            apps = appSummaries.map { AppDuration(it.pkg, it.foregroundMs) }.filter { it.ms > 0 }.sortedByDescending { it.ms },
+            audioApps = appSummaries.map { AppDuration(it.pkg, it.backgroundAudioMs) }.filter { it.ms > 0 }.sortedByDescending { it.ms },
+            appSummaries = appSummaries,
+            appHourlyMs = allPkgs.associateWith { pkg -> appHourly[pkg]?.toList() ?: List(24) { 0L } },
+            excludedForegroundMs = excluded,
+        )
+    }
+
+    /**
+     * v0.3.0 BUG-003：应用系统 UsageStats 修正记录。
+     * - 有 pkg == "" 的总量修正时，前台总量以该记录为准；
+     * - 单应用前台时长按各应用修正记录覆盖，并按前台+后台音频重新排序。
+     * 仅改展示/汇总口径，不改 raw_events / sessions。
+     */
+    fun applyCorrections(summary: DaySummary, records: Map<String, CorrectionRecord>): DaySummary {
+        if (records.isEmpty()) return summary
+        val totalRecord = records[""]
+        val merged = LinkedHashMap<String, AppSummary>()
+        for (a in summary.appSummaries) merged[a.pkg] = a
+        for ((pkg, rec) in records) {
+            if (pkg.isEmpty()) continue
+            val old = merged[pkg]
+            val systemMs = rec.systemMs.coerceAtLeast(0)
+            merged[pkg] = if (old != null) old.copy(foregroundMs = systemMs) else AppSummary(pkg, systemMs, 0L)
+        }
+        val apps = merged.values.filter { it.totalMs > 0L }.sortedByDescending { it.totalMs }
+        val fg = when {
+            totalRecord != null -> totalRecord.systemMs.coerceAtLeast(0)
+            else -> {
+                val oldFg = summary.appSummaries.associate { it.pkg to it.foregroundMs }
+                val newFg = apps.associate { it.pkg to it.foregroundMs }
+                val delta = newFg.keys.union(oldFg.keys).sumOf { pkg -> (newFg[pkg] ?: 0L) - (oldFg[pkg] ?: 0L) }
+                (summary.foregroundMs + delta).coerceAtLeast(0)
+            }
+        }
+        val foregroundApps = apps.filter { it.foregroundMs > 0 }
+            .map { AppDuration(it.pkg, it.foregroundMs) }
+            .sortedByDescending { it.ms }
+        return summary.copy(
+            foregroundMs = fg,
+            totalMs = fg + summary.backgroundAudioMs,
+            apps = foregroundApps,
+            appSummaries = apps,
+        )
     }
 }
 

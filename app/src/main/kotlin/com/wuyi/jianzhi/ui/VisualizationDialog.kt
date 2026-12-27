@@ -99,7 +99,7 @@ fun VisualizationDialog(state: UiState, onDismiss: () -> Unit) {
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                "今天（本地时间）· 简洁版与专业版均可用",
+                                "当前范围：${rangeDisplayTitle(state)} · 简洁版与专业版均可用",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -161,7 +161,7 @@ private fun RatioTab(state: UiState) {
     ) {
         if (summary == null) {
             Text(
-                "汇总数据尚未加载，请稍后重新打开。",
+                "汇总数据尚未加载，请稍后重新打开（若聚合模块已停用，请到专业模式配置中开启）。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -180,7 +180,7 @@ private fun RatioTab(state: UiState) {
             }.toMutableList()
             if (rest > 0L) slices += DonutSlice("其他", rest, colors[5 % colors.size])
             if (slices.isEmpty()) {
-                EmptyChartHint("当天暂无前台应用数据")
+                EmptyChartHint("所选范围暂无前台应用数据")
             } else {
                 DonutChart(
                     slices = slices,
@@ -194,11 +194,11 @@ private fun RatioTab(state: UiState) {
         // 2) 后台音频占比：应用选择器 + 两个比例（并排小环形图）
         RingSectionCard(
             title = "后台音频占比",
-            subtitle = "只列当天有后台音频且不在排除名单的应用",
+            subtitle = "只列所选范围有后台音频且不在排除名单的应用",
         ) {
             val audio: List<AppDuration> = summary.audioApps
             if (audio.isEmpty()) {
-                EmptyChartHint("当天暂无后台音频数据")
+                EmptyChartHint("所选范围暂无后台音频数据")
             } else {
                 val current = audio.firstOrNull { it.pkg == selectedPkg } ?: audio.first()
                 val label = rememberAppLabel(current.pkg)
@@ -283,7 +283,7 @@ private fun RatioTab(state: UiState) {
             }.toMutableList()
             if (rest > 0L) slices += DonutSlice("其他", rest, colors[5 % colors.size])
             if (slices.isEmpty()) {
-                EmptyChartHint("当天暂无软件使用数据")
+                EmptyChartHint("所选范围暂无软件使用数据")
             } else {
                 DonutChart(
                     slices = slices,
@@ -366,13 +366,13 @@ private fun TimelineTab(state: UiState) {
     ) {
         Text("每小时总时长曲线", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         Text(
-            "当天每小时的前台 + 后台音频总时长",
+            "所选范围每小时的前台 + 后台音频总时长（跨天按本地小时累计）",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(12.dp))
         if (summary == null || hourly.all { it <= 0L }) {
-            EmptyChartHint("当天暂无使用数据")
+            EmptyChartHint("所选范围暂无使用数据")
         } else {
             UsageLineChart(values = hourly, cumulative = false, modifier = Modifier.fillMaxWidth())
             HourAxisLabels()
@@ -393,15 +393,15 @@ private fun CumulativeTab(state: UiState) {
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
     ) {
-        Text("当天累计使用趋势", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text("所选范围累计使用趋势", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
         Text(
-            "从 0 点起累计的前台 + 后台音频总时长",
+            "从 0 点起按小时累计的前台 + 后台音频总时长",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(12.dp))
         if (summary == null || hourly.all { it <= 0L }) {
-            EmptyChartHint("当天暂无使用数据")
+            EmptyChartHint("所选范围暂无使用数据")
         } else {
             UsageLineChart(values = hourly, cumulative = true, modifier = Modifier.fillMaxWidth())
             HourAxisLabels()
@@ -429,7 +429,7 @@ private fun BarTab(state: UiState) {
         )
         Spacer(Modifier.height(12.dp))
         if (summary == null || hourly.all { it <= 0L }) {
-            EmptyChartHint("当天暂无使用数据")
+            EmptyChartHint("所选范围暂无使用数据")
         } else {
             HourlyChart(hourly = hourly, modifier = Modifier.fillMaxWidth())
             HourAxisLabels()

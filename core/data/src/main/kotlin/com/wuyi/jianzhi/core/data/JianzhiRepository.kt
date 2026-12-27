@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.os.Environment
 import android.provider.MediaStore
 import com.wuyi.jianzhi.core.engine.Aggregation
+import com.wuyi.jianzhi.core.engine.CorrectionRecord
 import com.wuyi.jianzhi.core.engine.DaySummary
 import com.wuyi.jianzhi.core.engine.EventType
 import com.wuyi.jianzhi.core.engine.RawEvent
@@ -23,7 +24,7 @@ import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 
-class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 2) {
+class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, "jianzhi.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -59,10 +60,12 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
             """.trimIndent()
         )
         db.execSQL(CREATE_SESSION_AGG)
+        db.execSQL(CREATE_CORRECTIONS)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) db.execSQL(CREATE_SESSION_AGG)
+        if (oldVersion < 3) db.execSQL(CREATE_CORRECTIONS)
     }
 
     companion object {
@@ -73,6 +76,15 @@ class DbHelper(context: Context) : SQLiteOpenHelper(context.applicationContext, 
                 "pkg TEXT NOT NULL DEFAULT '', " +
                 "ms INTEGER NOT NULL, " +
                 "PRIMARY KEY(hour_start, kind, pkg))"
+
+        const val CREATE_CORRECTIONS =
+            "CREATE TABLE IF NOT EXISTS corrections(" +
+                "day TEXT NOT NULL, " +
+                "pkg TEXT NOT NULL DEFAULT '', " +
+                "system_ms INTEGER NOT NULL, " +
+                "original_ms INTEGER NOT NULL, " +
+                "confirmed_at INTEGER NOT NULL, " +
+                "PRIMARY KEY(day, pkg))"
     }
 }
 
@@ -160,12 +172,88 @@ class JianzhiRepository(context: Context) {
         out
     }
 
-    fun summary(day: LocalDate, excluded: Set<String>, open: List<Session> = emptyList()): DaySummary {
-        val zone = java.time.ZoneId.systemDefault()
+    /**
+     * 单日汇总（默认应用 BUG-003 修正记录）。
+     * applyCorrections=false 用于对照窗口展示「修正前原始实测」。
+     */
+    fun summary(
+        day: LocalDate,
+        excluded: Set<String>,
+        open: List<Session> = emptyList(),
+        applyCorrections: Boolean = true,
+    ): DaySummary {
+        val zone = ZoneId.systemDefault()
         val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
         val end = start + 86_400_000L
         val closed = sessionsBetween(start, end) + aggregatedBetween(start, end)
-        return Aggregation.summarize(closed + open, start, end, excluded)
+        val base = Aggregation.summarize(closed + open, start, end, excluded)
+        return if (applyCorrections) Aggregation.applyCorrections(base, corrections(day)) else base
+    }
+
+    /**
+     * v0.3.0 REQ-008：按起止日期（含首尾）汇总。
+     * 复用单日 summary 与 Aggregation.merge，多日按本地时钟小时跨天累计。
+     * open 只在 rangeEnd 是当天时由调用方传入。
+     */
+    fun summaryRange(
+        startInclusive: LocalDate,
+        endInclusive: LocalDate,
+        excluded: Set<String>,
+        open: List<Session> = emptyList(),
+    ): DaySummary {
+        val end = if (endInclusive.isBefore(startInclusive)) startInclusive else endInclusive
+        val days = buildList {
+            var d = startInclusive
+            while (!d.isAfter(end)) {
+                add(d)
+                d = d.plusDays(1)
+            }
+        }
+        val list = days.map { d ->
+            summary(d, excluded, open, applyCorrections = true)
+        }
+        return if (list.size == 1) list[0] else Aggregation.merge(list)!!
+    }
+
+    /** v0.3.0 BUG-003：读取某天的修正记录（key 为包名，空字符串表示前台总量）。 */
+    fun corrections(day: LocalDate): Map<String, CorrectionRecord> = synchronized(lock) {
+        val out = LinkedHashMap<String, CorrectionRecord>()
+        helper.readableDatabase.rawQuery(
+            "SELECT pkg, system_ms, original_ms, confirmed_at FROM corrections WHERE day = ?",
+            arrayOf(day.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val pkg = c.getString(0)
+                out[pkg] = CorrectionRecord(pkg, c.getLong(1), c.getLong(2), c.getLong(3))
+            }
+        }
+        out
+    }
+
+    /** 用一组新修正记录整体替换某天的修正（调用方已让用户确认覆盖）。 */
+    fun replaceCorrections(day: LocalDate, records: Map<String, CorrectionRecord>) = synchronized(lock) {
+        val db = helper.writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("corrections", "day = ?", arrayOf(day.toString()))
+            for (r in records.values) {
+                val cv = ContentValues().apply {
+                    put("day", day.toString())
+                    put("pkg", r.pkg)
+                    put("system_ms", r.systemMs)
+                    put("original_ms", r.originalMs)
+                    put("confirmed_at", r.confirmedAt)
+                }
+                db.insertWithOnConflict("corrections", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun clearCorrections(day: LocalDate) = synchronized(lock) {
+        helper.writableDatabase.delete("corrections", "day = ?", arrayOf(day.toString()))
     }
 
     /** 已聚合的旧时段（session_agg）还原成区间，与明细合并后再汇总。 */
@@ -272,6 +360,7 @@ class JianzhiRepository(context: Context) {
             db.delete("sessions", null, null)
             db.delete("session_agg", null, null)
             db.delete("system_numbers", null, null)
+            db.delete("corrections", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
