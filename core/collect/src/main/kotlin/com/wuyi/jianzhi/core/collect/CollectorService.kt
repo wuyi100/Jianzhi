@@ -52,10 +52,16 @@ class CollectorService : Service() {
     private var lastEventTs = 0L
     private var freshStartFlag = true
     private var lastCleanupAt = 0L
+    @Volatile
     private var lastPersistedMeta: CollectorMeta? = null
     private var lastResetEpoch = 0L
+    private var repoResetEpoch = 0L
     /** 缓存 lastEventTs 同毫秒已见事件，避免 queryEvents 闭区间反复空开写事务，同时不漏同毫秒兄弟事件。 */
     private var trailingBoundaryEvents: Set<RawEvent> = emptySet()
+    /** 缓存时钟回拨后被 CONFLICT_IGNORE 忽略的未来重复事件，避免每 2s 空开 SQLite 写事务。 */
+    private var ignoredFutureEvents: Set<RawEvent> = emptySet()
+    @Volatile
+    private var explicitStopPaused: Boolean? = null
 
     private var loopJob: Job? = null
     private val startedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -72,14 +78,18 @@ class CollectorService : Service() {
         media = MediaCollector(this)
         proConfig = ProRuntimeConfig(this)
         lastResetEpoch = CollectorState.currentResetEpoch
+        repoResetEpoch = repo.currentResetEpoch
         createChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            explicitStopPaused = intent.getBooleanExtra(EXTRA_PAUSED, prefs.paused)
+            stopping = true
             stopSelf()
             return START_NOT_STICKY
         }
+        explicitStopPaused = null
         stopping = false
         startForeground(NOTIFICATION_ID, buildNotification())
         running = true
@@ -93,8 +103,12 @@ class CollectorService : Service() {
     }
 
     private fun initState() {
+        val expectedRepoEpoch = repo.currentResetEpoch
+        val expectedUiEpoch = CollectorState.currentResetEpoch
+        if (stopping) return
         val now = System.currentTimeMillis()
         val meta = repo.readCollectorMeta(legacyPrefs = prefs)
+        if (stopping) return
         var nextMachine: TimelineMachine
         var nextAudio: AudioMachine
         var nextLastTs = meta.lastEventTs
@@ -102,9 +116,10 @@ class CollectorService : Service() {
         var nextCleanupAt = meta.lastCleanupAt
         var nextTrailing: Set<RawEvent> = emptySet()
 
-        // 时钟回拨保护：避免 lastEventTs > now 导致 queryEvents 长期空返回。
+        // 时钟回拨保护：删除晚于 now 的残留事件，避免后续重复命中 CONFLICT_IGNORE 造成空转。
         val clockRolledBack = nextLastTs > now
         if (clockRolledBack) {
+            runCatching { repo.deleteFutureEvents(now) }
             nextLastTs = now
         }
 
@@ -122,12 +137,12 @@ class CollectorService : Service() {
                 lastCleanupAt = nextCleanupAt,
                 migratedFromSp = true,
             )
-            repo.saveCollectorMeta(saved)
-            lastPersistedMeta = saved
+            if (!stopping && repo.saveCollectorMeta(saved, expectedRepoEpoch)) lastPersistedMeta = saved
         } else if (nextFresh || clockRolledBack) {
             // 首次安装 / 暂停后恢复 / 清空后重启 / 时钟回拨：dry-run 回放最近 24h 恢复当前状态（不写库）。
             val temp = TimelineMachine()
             val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
+            if (stopping) return
             for (e in events) temp.onEvent(e)
             temp.rebase(now)
             nextMachine = temp
@@ -144,8 +159,7 @@ class CollectorService : Service() {
                 lastCleanupAt = nextCleanupAt,
                 migratedFromSp = true,
             )
-            repo.saveCollectorMeta(saved)
-            lastPersistedMeta = saved
+            if (!stopping && repo.saveCollectorMeta(saved, expectedRepoEpoch)) lastPersistedMeta = saved
         } else {
             // 非暂停状态下重启（v0.2.2 BUG-001 修复）：
             // 若停摆超过 24h，绝不把 24h 事件喂给超过 24h 前的旧状态，防止拼出虚假超大段。
@@ -155,6 +169,7 @@ class CollectorService : Service() {
             if (gapTooLarge) {
                 val temp = TimelineMachine()
                 val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
+                if (stopping) return
                 for (e in events) temp.onEvent(e)
                 temp.rebase(now)
                 nextMachine = temp
@@ -169,11 +184,11 @@ class CollectorService : Service() {
                     lastCleanupAt = nextCleanupAt,
                     migratedFromSp = true,
                 )
-                repo.saveCollectorMeta(saved)
-                lastPersistedMeta = saved
+                if (!stopping && repo.saveCollectorMeta(saved, expectedRepoEpoch)) lastPersistedMeta = saved
             } else {
                 nextMachine = TimelineMachine(TimelineState.decode(meta.timelineState))
                 val events = usage.pollEvents(nextLastTs, now)
+                if (stopping) return
                 if (events.isNotEmpty()) {
                     // 单事务原子提交：raw_events 去重 + 闭合 sessions + collector_meta 游标。
                     val saved = repo.commitUsageBatch(
@@ -184,7 +199,8 @@ class CollectorService : Service() {
                         audioClosed = emptyList(),
                         freshStart = false,
                         lastCleanupAt = nextCleanupAt,
-                    )
+                        expectedResetEpoch = expectedRepoEpoch,
+                    ) ?: return
                     nextMachine = TimelineMachine(TimelineState.decode(saved.timelineState))
                     nextLastTs = saved.lastEventTs
                     nextFresh = false
@@ -201,12 +217,12 @@ class CollectorService : Service() {
                         lastCleanupAt = nextCleanupAt,
                         migratedFromSp = true,
                     )
-                    repo.saveCollectorMeta(saved)
-                    lastPersistedMeta = saved
+                    if (!stopping && repo.saveCollectorMeta(saved, expectedRepoEpoch)) lastPersistedMeta = saved
                 }
             }
         }
 
+        if (stopping) return
         synchronized(stateLock) {
             machine = nextMachine
             audio = nextAudio
@@ -214,7 +230,9 @@ class CollectorService : Service() {
             freshStartFlag = nextFresh
             lastCleanupAt = nextCleanupAt
             trailingBoundaryEvents = nextTrailing
-            lastResetEpoch = CollectorState.currentResetEpoch
+            ignoredFutureEvents = emptySet()
+            lastResetEpoch = expectedUiEpoch
+            repoResetEpoch = expectedRepoEpoch
         }
     }
 
@@ -234,8 +252,9 @@ class CollectorService : Service() {
         val now = System.currentTimeMillis()
 
         // 检测用户是否在运行时执行了清空数据：立即丢弃旧内存状态，防止清空前未闭合段随后写回。
-        val currentEpoch = CollectorState.currentResetEpoch
-        if (currentEpoch != lastResetEpoch) {
+        val currentUiEpoch = CollectorState.currentResetEpoch
+        val currentRepoEpoch = repo.currentResetEpoch
+        if (currentUiEpoch != lastResetEpoch || currentRepoEpoch != repoResetEpoch) {
             val freshMeta = CollectorMeta(
                 timelineState = TimelineState().encode(),
                 audioState = AudioState().encode(),
@@ -251,76 +270,116 @@ class CollectorService : Service() {
                 freshStartFlag = false
                 lastCleanupAt = 0L
                 trailingBoundaryEvents = emptySet()
-                lastResetEpoch = currentEpoch
+                ignoredFutureEvents = emptySet()
+                lastResetEpoch = currentUiEpoch
+                repoResetEpoch = currentRepoEpoch
                 lastPersistedMeta = freshMeta
             }
-            repo.saveCollectorMeta(freshMeta)
+            if (!stopping) repo.saveCollectorMeta(freshMeta, currentRepoEpoch)
             CollectorState.clearOpen()
             return
         }
 
         val curCursor: Long
         val curTrailing: Set<RawEvent>
+        val curIgnoredFuture: Set<RawEvent>
         val curCleanupAt: Long
         val curFresh: Boolean
+        val curRepoEpoch: Long
         synchronized(stateLock) {
             if (lastEventTs > now) {
-                // 运行期时钟回拨：重置游标避免卡死。
+                // 运行期时钟回拨：删除晚于 now 的事件并重置游标避免卡死/重复冲突空转。
+                runCatching { repo.deleteFutureEvents(now) }
                 lastEventTs = now
                 machine.rebase(now)
                 audio.rebase(now)
                 trailingBoundaryEvents = emptySet()
+                ignoredFutureEvents = emptySet()
             }
             curCursor = lastEventTs
             curTrailing = trailingBoundaryEvents
+            curIgnoredFuture = ignoredFutureEvents
             curCleanupAt = lastCleanupAt
             curFresh = freshStartFlag
+            curRepoEpoch = repoResetEpoch
         }
 
         val usageOn = usageActive()
         val mediaOn = mediaActive()
 
+        // 若此前停用过采集、现重新启用且 freshStart 为 true，走 24h 干跑重建当前解锁/前台态。
+        if (usageOn && curFresh) {
+            val temp = TimelineMachine()
+            val rebuildEvents = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
+            if (stopping) return
+            for (e in rebuildEvents) temp.onEvent(e)
+            temp.rebase(now)
+            val newCursor = if (rebuildEvents.isNotEmpty()) maxOf(now, rebuildEvents.maxOf { it.ts }) else now
+            val metaAfterRebuild = CollectorMeta(
+                timelineState = temp.state.encode(),
+                audioState = synchronized(stateLock) { audio.state.encode() },
+                lastEventTs = newCursor,
+                freshStart = false,
+                lastCleanupAt = curCleanupAt,
+                migratedFromSp = true,
+            )
+            if (!stopping && repo.saveCollectorMeta(metaAfterRebuild, curRepoEpoch)) {
+                synchronized(stateLock) {
+                    machine = temp
+                    lastEventTs = newCursor
+                    freshStartFlag = false
+                    trailingBoundaryEvents = rebuildEvents.filter { it.ts == newCursor }.toSet()
+                    ignoredFutureEvents = emptySet()
+                    lastPersistedMeta = metaAfterRebuild
+                }
+            }
+            return
+        }
+
         // 在 stateLock 之外执行 IPC，避免主线程 onDestroy 等待阻塞。
         val rawPolled = if (usageOn) usage.pollEvents(curCursor, now) else emptyList()
         val freshEvents = if (usageOn && rawPolled.isNotEmpty()) {
-            rawPolled.filter { e -> e.ts > curCursor || (e.ts == curCursor && e !in curTrailing) }
+            rawPolled.filter { e ->
+                (e.ts > curCursor && e !in curIgnoredFuture) ||
+                    (e.ts == curCursor && e !in curTrailing)
+            }
         } else {
             emptyList()
         }
         val playingPkg = if (mediaOn) media.playingPackage() else null
 
-        val localMachine: TimelineMachine
-        val audioClosed: List<Session>
-        val nextAudioState: String
-        val openNow: List<Session>
-        val nextTrailing: Set<RawEvent>
+        if (stopping || CollectorState.currentResetEpoch != currentUiEpoch || repo.currentResetEpoch != curRepoEpoch) {
+            return
+        }
 
+        // 使用副本推进 AudioMachine，防止事务失败或 stopping 拦截后丢失闭合音频段。
+        val localMachine: TimelineMachine
+        val workingAudio: AudioMachine
+        val curFreshFlag: Boolean
         synchronized(stateLock) {
             if (!usageOn) {
                 machine = TimelineMachine()
                 lastEventTs = now
+                freshStartFlag = true
                 trailingBoundaryEvents = emptySet()
+                ignoredFutureEvents = emptySet()
             }
             localMachine = machine
-            audioClosed = if (mediaOn) {
-                val fg = if (machine.state.unlocked) machine.state.fgPkg else null
-                audio.sample(playingPkg, fg, now)
-            } else {
-                val closed = audio.flush(now)
-                audio = AudioMachine()
-                closed
-            }
-            nextAudioState = audio.state.encode()
-            nextTrailing = if (freshEvents.isNotEmpty()) {
-                val maxTs = maxOf(curCursor, freshEvents.maxOf { it.ts })
-                if (maxTs == curCursor) curTrailing + freshEvents else freshEvents.filter { it.ts == maxTs }.toSet()
-            } else {
-                curTrailing
-            }
-            openNow = machine.openSessions(now) + audio.openSessions(now)
+            workingAudio = AudioMachine(audio.state)
+            curFreshFlag = freshStartFlag
+        }
+        val audioClosed = if (mediaOn) {
+            val fg = if (localMachine.state.unlocked) localMachine.state.fgPkg else null
+            workingAudio.sample(playingPkg, fg, now)
+        } else {
+            workingAudio.flush(now)
+        }
+        val nextAudioState = workingAudio.state.encode()
+
+        if (stopping || CollectorState.currentResetEpoch != currentUiEpoch || repo.currentResetEpoch != curRepoEpoch) {
+            return
         }
 
-        if (stopping) return
         if (freshEvents.isNotEmpty() || audioClosed.isNotEmpty()) {
             // 单事务提交新事件、闭合段、与 collector_meta，零重复且无 SP/SQLite 状态撕裂。
             val saved = repo.commitUsageBatch(
@@ -329,49 +388,69 @@ class CollectorService : Service() {
                 fallbackCursorTs = if (usageOn) curCursor else now,
                 audioState = nextAudioState,
                 audioClosed = audioClosed,
-                freshStart = curFresh,
+                freshStart = curFreshFlag,
                 lastCleanupAt = curCleanupAt,
-            )
+                expectedResetEpoch = curRepoEpoch,
+            ) ?: return
             val updatedMachine = TimelineMachine(TimelineState.decode(saved.timelineState))
+            val nextTrailing = if (saved.lastEventTs == curCursor) {
+                curTrailing + freshEvents.filter { it.ts == curCursor }
+            } else {
+                freshEvents.filter { it.ts == saved.lastEventTs }.toSet()
+            }
+            val nextIgnoredFuture = if (saved.lastEventTs == curCursor) {
+                curIgnoredFuture + freshEvents.filter { it.ts > curCursor }
+            } else {
+                emptySet()
+            }
             synchronized(stateLock) {
                 machine = updatedMachine
+                audio = workingAudio
                 lastEventTs = saved.lastEventTs
                 trailingBoundaryEvents = nextTrailing
+                ignoredFutureEvents = nextIgnoredFuture
                 lastPersistedMeta = saved
             }
-            CollectorState.updateOpen(synchronized(stateLock) { updatedMachine.openSessions(now) + audio.openSessions(now) })
+            CollectorState.updateOpen(updatedMachine.openSessions(now) + workingAudio.openSessions(now))
         } else {
             val candidate = CollectorMeta(
                 timelineState = localMachine.state.encode(),
                 audioState = nextAudioState,
                 lastEventTs = if (usageOn) curCursor else now,
-                freshStart = curFresh,
+                freshStart = curFreshFlag,
                 lastCleanupAt = curCleanupAt,
                 migratedFromSp = true,
             )
             // 脏检查：状态与游标零变化时跳过一切磁盘写入。
             if (candidate != lastPersistedMeta) {
-                repo.saveCollectorMeta(candidate)
-                lastPersistedMeta = candidate
+                if (repo.saveCollectorMeta(candidate, curRepoEpoch)) {
+                    lastPersistedMeta = candidate
+                } else {
+                    return
+                }
             }
-            CollectorState.updateOpen(openNow)
+            synchronized(stateLock) {
+                audio = workingAudio
+            }
+            CollectorState.updateOpen(localMachine.openSessions(now) + workingAudio.openSessions(now))
         }
 
         // processor.retention 关闭时跳过按保留策略的清理；显式清空数据仍可用。
-        if (retentionActive() && now - curCleanupAt > CLEANUP_INTERVAL_MS) {
+        if (!stopping && retentionActive() && now - curCleanupAt > CLEANUP_INTERVAL_MS) {
             repo.cleanup(now, prefs.retentionDays)
-            val updated = lastPersistedMeta?.copy(lastCleanupAt = now) ?: CollectorMeta(
+            val updated = (lastPersistedMeta?.copy(lastCleanupAt = now) ?: CollectorMeta(
                 timelineState = localMachine.state.encode(),
                 audioState = nextAudioState,
                 lastEventTs = if (usageOn) lastEventTs else now,
-                freshStart = curFresh,
+                freshStart = curFreshFlag,
                 lastCleanupAt = now,
                 migratedFromSp = true,
-            )
-            repo.saveCollectorMeta(updated)
-            synchronized(stateLock) {
-                lastCleanupAt = now
-                lastPersistedMeta = updated
+            ))
+            if (repo.saveCollectorMeta(updated, curRepoEpoch)) {
+                synchronized(stateLock) {
+                    lastCleanupAt = now
+                    lastPersistedMeta = updated
+                }
             }
         }
     }
@@ -394,33 +473,44 @@ class CollectorService : Service() {
         val snapshotAudio: AudioState
         val snapshotLastTs: Long
         val snapshotCleanupAt: Long
-        val paused = prefs.paused
+        val snapshotUiEpoch: Long
+        val snapshotRepoEpoch: Long
+        val paused = explicitStopPaused ?: prefs.paused
         synchronized(stateLock) {
             snapshotMachine = machine.state
             snapshotAudio = audio.state
             snapshotLastTs = lastEventTs
             snapshotCleanupAt = lastCleanupAt
+            snapshotUiEpoch = lastResetEpoch
+            snapshotRepoEpoch = repoResetEpoch
         }
-        if (paused) {
+        val wasCleared = snapshotUiEpoch != CollectorState.currentResetEpoch ||
+            snapshotRepoEpoch != repo.currentResetEpoch
+        if (!wasCleared && paused) {
             // 用户主动暂停：闭合当前段并重置状态机，下次恢复从 now 重新开始。
             val m = TimelineMachine(snapshotMachine)
             val a = AudioMachine(snapshotAudio)
             val closed = m.flush(now, reset = true) + a.flush(now, reset = true)
             runCatching {
-                repo.storeSessions(closed)
-                repo.saveCollectorMeta(
-                    CollectorMeta(
-                        timelineState = TimelineState().encode(),
-                        audioState = AudioState().encode(),
-                        lastEventTs = now,
-                        freshStart = true,
-                        lastCleanupAt = snapshotCleanupAt,
-                        migratedFromSp = true,
-                    ),
-                )
+                if (repo.storeSessions(closed, snapshotRepoEpoch)) {
+                    val preservedCleanup = if (snapshotCleanupAt > 0L) snapshotCleanupAt else {
+                        lastPersistedMeta?.lastCleanupAt ?: 0L
+                    }
+                    repo.saveCollectorMeta(
+                        CollectorMeta(
+                            timelineState = TimelineState().encode(),
+                            audioState = AudioState().encode(),
+                            lastEventTs = now,
+                            freshStart = true,
+                            lastCleanupAt = preservedCleanup,
+                            migratedFromSp = true,
+                        ),
+                        expectedResetEpoch = snapshotRepoEpoch,
+                    )
+                }
             }
             prefs.freshStart = true
-        } else if (snapshotLastTs > 0L) {
+        } else if (!wasCleared && snapshotLastTs > 0L) {
             // 非暂停状态下被系统销毁：保留最新状态与游标，下次启动无损回放。
             // 若 initState 尚未完成（snapshotLastTs == 0），不覆盖既有持久态。
             runCatching {
@@ -433,6 +523,7 @@ class CollectorService : Service() {
                         lastCleanupAt = snapshotCleanupAt,
                         migratedFromSp = true,
                     ),
+                    expectedResetEpoch = snapshotRepoEpoch,
                 )
             }
         }
@@ -481,6 +572,7 @@ class CollectorService : Service() {
         private const val REBUILD_WINDOW_MS = 24 * 3_600_000L
         private const val CLEANUP_INTERVAL_MS = 6 * 3_600_000L
         const val ACTION_STOP = "com.wuyi.jianzhi.action.STOP_COLLECT"
+        const val EXTRA_PAUSED = "paused"
 
         @Volatile
         var running: Boolean = false
@@ -494,7 +586,19 @@ class CollectorService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, paused: Boolean = false) {
+            if (paused && running) {
+                val intent = Intent(context, CollectorService::class.java).apply {
+                    action = ACTION_STOP
+                    putExtra(EXTRA_PAUSED, true)
+                }
+                try {
+                    context.startService(intent)
+                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "ACTION_STOP failed, falling back to stopService", e)
+                }
+            }
             context.stopService(Intent(context, CollectorService::class.java))
         }
     }

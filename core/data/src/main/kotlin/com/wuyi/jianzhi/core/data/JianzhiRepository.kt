@@ -217,6 +217,7 @@ class JianzhiRepository(context: Context) {
 
     companion object {
         private val PROCESS_LOCK = Any()
+        private val RESET_EPOCH = java.util.concurrent.atomic.AtomicLong(0L)
 
         @Volatile
         private var instance: JianzhiRepository? = null
@@ -226,6 +227,8 @@ class JianzhiRepository(context: Context) {
                 instance ?: JianzhiRepository(context.applicationContext).also { instance = it }
             }
     }
+
+    val currentResetEpoch: Long get() = RESET_EPOCH.get()
 
     // ---------- 采集游标与原子提交（v5 collector_meta） ----------
 
@@ -254,13 +257,28 @@ class JianzhiRepository(context: Context) {
         migrated
     }
 
-    fun saveCollectorMeta(meta: CollectorMeta) = synchronized(lock) {
+    fun saveCollectorMeta(meta: CollectorMeta, expectedResetEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized false
         writeCollectorMetaLocked(helper.writableDatabase, meta)
+        true
+    }
+
+    /** 更新 collector_meta 中的 last_cleanup_at（供 AppViewModel 启动清理与服务共享）。 */
+    fun recordCleanupAt(ts: Long) = synchronized(lock) {
+        val db = helper.writableDatabase
+        val existing = queryCollectorMeta(db) ?: CollectorMeta(migratedFromSp = false)
+        writeCollectorMetaLocked(db, existing.copy(lastCleanupAt = ts))
+    }
+
+    /** 时钟回拨后删除晚于 now 的原始事件，避免后续重复命中 CONFLICT_IGNORE 造成空转写事务。 */
+    fun deleteFutureEvents(now: Long) = synchronized(lock) {
+        helper.writableDatabase.delete("raw_events", "ts > ?", arrayOf(now.toString()))
     }
 
     /**
      * 单事务原子提交：去重插入 raw_events → 仅将真正新插入且不倒退的事件喂给状态机 → 写闭合 sessions → 更新 collector_meta。
-     * 杜绝“区间已落库、游标未更新”时强杀重启导致的双倍计数。
+     * - 使用编译 SQLiteStatement INSERT OR IGNORE 区分唯一冲突(-1L)与真实磁盘/IO 异常（会抛出并回滚）；
+     * - 若 expectedResetEpoch 已变更（发生 clearAll），在锁内直接放弃提交，防止清空前旧段复活。
      */
     fun commitUsageBatch(
         events: List<RawEvent>,
@@ -270,7 +288,9 @@ class JianzhiRepository(context: Context) {
         audioClosed: List<Session>,
         freshStart: Boolean,
         lastCleanupAt: Long,
-    ): CollectorMeta = synchronized(lock) {
+        expectedResetEpoch: Long? = null,
+    ): CollectorMeta? = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized null
         val db = helper.writableDatabase
         // 在副本上推进状态机，避免 SQLite 事务回滚时污染调用方的内存状态。
         val working = com.wuyi.jianzhi.core.engine.TimelineMachine(machine.state)
@@ -278,16 +298,24 @@ class JianzhiRepository(context: Context) {
         try {
             var maxInsertedTs = fallbackCursorTs
             val newlyInserted = ArrayList<RawEvent>()
-            for (e in events) {
-                val cv = ContentValues().apply {
-                    put("ts", e.ts)
-                    put("type", e.type.name)
-                    put("pkg", e.pkg ?: "")
-                }
-                val row = db.insertWithOnConflict("raw_events", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
-                if (row != -1L) {
-                    newlyInserted += e
-                    if (e.ts > maxInsertedTs) maxInsertedTs = e.ts
+            if (events.isNotEmpty()) {
+                val rawStmt = db.compileStatement(
+                    "INSERT OR IGNORE INTO raw_events(ts, type, pkg) VALUES (?, ?, ?)"
+                )
+                try {
+                    for (e in events) {
+                        rawStmt.clearBindings()
+                        rawStmt.bindLong(1, e.ts)
+                        rawStmt.bindString(2, e.type.name)
+                        rawStmt.bindString(3, e.pkg ?: "")
+                        val row = rawStmt.executeInsert()
+                        if (row != -1L) {
+                            newlyInserted += e
+                            if (e.ts > maxInsertedTs) maxInsertedTs = e.ts
+                        }
+                    }
+                } finally {
+                    rawStmt.close()
                 }
             }
             val closed = ArrayList<Session>(audioClosed.size + 4)
@@ -298,15 +326,23 @@ class JianzhiRepository(context: Context) {
                 }
             }
             closed += audioClosed
-            for (s in closed) {
-                if (s.end <= s.start) continue
-                val cv = ContentValues().apply {
-                    put("kind", s.kind.name)
-                    put("pkg", s.pkg ?: "")
-                    put("start", s.start)
-                    put("end", s.end)
+            if (closed.isNotEmpty()) {
+                val sessStmt = db.compileStatement(
+                    "INSERT INTO sessions(kind, pkg, start, end) VALUES (?, ?, ?, ?)"
+                )
+                try {
+                    for (s in closed) {
+                        if (s.end <= s.start) continue
+                        sessStmt.clearBindings()
+                        sessStmt.bindString(1, s.kind.name)
+                        sessStmt.bindString(2, s.pkg ?: "")
+                        sessStmt.bindLong(3, s.start)
+                        sessStmt.bindLong(4, s.end)
+                        sessStmt.executeInsert()
+                    }
+                } finally {
+                    sessStmt.close()
                 }
-                db.insert("sessions", null, cv)
             }
             val nextMeta = CollectorMeta(
                 timelineState = working.state.encode(),
@@ -342,16 +378,22 @@ class JianzhiRepository(context: Context) {
         }
 
     private fun writeCollectorMetaLocked(db: SQLiteDatabase, meta: CollectorMeta) {
-        val cv = ContentValues().apply {
-            put("id", 1)
-            put("timeline_state", meta.timelineState)
-            put("audio_state", meta.audioState)
-            put("last_event_ts", meta.lastEventTs)
-            put("fresh_start", if (meta.freshStart) 1 else 0)
-            put("last_cleanup_at", meta.lastCleanupAt)
-            put("migrated_from_sp", if (meta.migratedFromSp) 1 else 0)
+        val stmt = db.compileStatement(
+            "INSERT OR REPLACE INTO collector_meta(" +
+                "id, timeline_state, audio_state, last_event_ts, fresh_start, last_cleanup_at, migrated_from_sp" +
+                ") VALUES (1, ?, ?, ?, ?, ?, ?)"
+        )
+        try {
+            stmt.bindString(1, meta.timelineState)
+            stmt.bindString(2, meta.audioState)
+            stmt.bindLong(3, meta.lastEventTs)
+            stmt.bindLong(4, if (meta.freshStart) 1L else 0L)
+            stmt.bindLong(5, meta.lastCleanupAt)
+            stmt.bindLong(6, if (meta.migratedFromSp) 1L else 0L)
+            stmt.executeInsert()
+        } finally {
+            stmt.close()
         }
-        db.insertWithOnConflict("collector_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     // ---------- 写入 ----------
@@ -378,25 +420,33 @@ class JianzhiRepository(context: Context) {
         inserted
     }
 
-    fun storeSessions(sessions: List<Session>) = synchronized(lock) {
-        if (sessions.isEmpty()) return
+    fun storeSessions(sessions: List<Session>, expectedResetEpoch: Long? = null): Boolean = synchronized(lock) {
+        if (expectedResetEpoch != null && RESET_EPOCH.get() != expectedResetEpoch) return@synchronized false
+        if (sessions.isEmpty()) return@synchronized true
         val db = helper.writableDatabase
         db.beginTransaction()
         try {
-            for (s in sessions) {
-                if (s.end <= s.start) continue
-                val cv = ContentValues().apply {
-                    put("kind", s.kind.name)
-                    put("pkg", s.pkg ?: "")
-                    put("start", s.start)
-                    put("end", s.end)
+            val stmt = db.compileStatement(
+                "INSERT INTO sessions(kind, pkg, start, end) VALUES (?, ?, ?, ?)"
+            )
+            try {
+                for (s in sessions) {
+                    if (s.end <= s.start) continue
+                    stmt.clearBindings()
+                    stmt.bindString(1, s.kind.name)
+                    stmt.bindString(2, s.pkg ?: "")
+                    stmt.bindLong(3, s.start)
+                    stmt.bindLong(4, s.end)
+                    stmt.executeInsert()
                 }
-                db.insert("sessions", null, cv)
+            } finally {
+                stmt.close()
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        true
     }
 
     // ---------- 读取 ----------
@@ -441,9 +491,11 @@ class JianzhiRepository(context: Context) {
         val zone = ZoneId.systemDefault()
         val start = day.atStartOfDay(zone).toInstant().toEpochMilli()
         val end = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val closed = sessionsBetween(start, end) + aggregatedBetween(start, end)
+        // 在同一把锁内读取 sessions / session_agg / corrections，避免与 cleanup() 交错双计。
+        val (closed, recs) = synchronized(lock) {
+            (sessionsBetween(start, end) + aggregatedBetween(start, end)) to corrections(day)
+        }
         val raw = Aggregation.summarize(closed + open, start, end, excluded)
-        val recs = corrections(day)
         val effective = Aggregation.applyCorrections(raw, recs)
         return DaySummaryPair(raw, effective, recs)
     }
@@ -480,8 +532,12 @@ class JianzhiRepository(context: Context) {
         val zone = ZoneId.systemDefault()
         val rangeStartMs = startInclusive.atStartOfDay(zone).toInstant().toEpochMilli()
         val rangeEndMs = end.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val allSessions = sessionsBetween(rangeStartMs, rangeEndMs) + aggregatedBetween(rangeStartMs, rangeEndMs) + open
-        val allCorrections = correctionsRange(startInclusive, end)
+        // 在同一把锁内读取 sessions / session_agg / corrections，避免与 cleanup() 交错双计。
+        val (closed, allCorrections) = synchronized(lock) {
+            (sessionsBetween(rangeStartMs, rangeEndMs) + aggregatedBetween(rangeStartMs, rangeEndMs)) to
+                correctionsRange(startInclusive, end)
+        }
+        val allSessions = closed + open
 
         val rawList = ArrayList<DaySummary>()
         val effList = ArrayList<DaySummary>()
@@ -863,6 +919,8 @@ class JianzhiRepository(context: Context) {
                 ),
             )
             db.setTransactionSuccessful()
+            // 仅在事务成功后递增，确保所有并发在途采集写入被拦截放弃。
+            RESET_EPOCH.incrementAndGet()
         } finally {
             db.endTransaction()
         }

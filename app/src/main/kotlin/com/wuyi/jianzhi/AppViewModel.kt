@@ -123,6 +123,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 由 UI ON_START / ON_STOP 驱动，退至后台后停止无意义刷新。 */
     private val uiActive = MutableStateFlow(false)
+    /** 每次排除/标签/专业模式配置变更后递增，防止旧 refresh 结果短暂覆盖乐观更新。 */
+    private val mutationEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     /** 顺序合并刷新请求，防止慢查询（如 30 天）被 2 秒 emit 连续 cancel 导致 livelock。 */
     private val pendingForceUsage = AtomicBoolean(false)
     private val refreshRequests = MutableSharedFlow<Unit>(
@@ -188,6 +190,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun performRefresh(forceUsage: Boolean) {
         val app = getApplication<Application>()
         val snapshot = _state.value
+        val startMutation = mutationEpoch.get()
         val today = LocalDate.now()
         var start = snapshot.rangeStart
         var end = snapshot.rangeEnd
@@ -195,20 +198,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (start.isAfter(end)) start = end
         val singleDay = start == end
         val open = if (end == today) CollectorState.openSessions.value else emptyList()
-        val excluded = prefs.excludedPackages().toSet()
         if (forceUsage) synchronized(usageCacheLock) { usageCache.keys.removeAll { it.day == end } }
 
         val result = withContext(Dispatchers.IO) {
+            val excluded = prefs.excludedPackages().toSet()
             val settings = proStore.load()
             val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
             val retentionOn = ProTemplate.isEnabled(settings, "processor.retention")
 
             // 方案 §4：升级后立即按 30 天清理明细（不等 6 小时任务）。
-            // 每个进程只在首次刷新时执行一次；retention 模块关闭时跳过。
+            // 每个进程只在首次刷新时执行一次；同步写入 collector_meta.last_cleanup_at 避免服务重复清理。
             if (retentionOn && startupCleanupDone.compareAndSet(false, true)) {
                 val ok = runCatching {
                     val now = System.currentTimeMillis()
                     repo.cleanup(now, prefs.retentionDays)
+                    repo.recordCleanupAt(now)
                     prefs.lastCleanupAt = now
                 }.isSuccess
                 if (!ok) startupCleanupDone.set(false)
@@ -275,9 +279,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
+        val excludedForState = result.extraExclusions.let {
+            (com.wuyi.jianzhi.core.engine.DefaultExclusions.PACKAGES - result.cancelledBuiltins) + it
+        }
         _state.update { old ->
-            // 用户已切换范围或刷新被新请求取代时丢弃旧结果，避免旧数据覆盖新范围。
-            if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd) {
+            // 用户已切换范围或发生配置变更（排除/标签/专业模式）时丢弃旧结果，避免覆盖新状态。
+            if (old.rangeStart != snapshot.rangeStart || old.rangeEnd != snapshot.rangeEnd || mutationEpoch.get() != startMutation) {
                 old
             } else {
                 val tagStats = result.summary?.let {
@@ -298,7 +305,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     paused = result.paused,
                     retentionDays = result.retentionDays,
                     extraExclusions = result.extraExclusions,
-                    excludedPackages = excluded,
+                    excludedPackages = excludedForState,
                     cancelledBuiltins = result.cancelledBuiltins,
                     exclusionPickerSeen = result.exclusionPickerSeen,
                     permissions = result.permissions,
@@ -380,7 +387,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             CollectorService.start(app)
         } else {
             prefs.paused = true
-            CollectorService.stop(app)
+            CollectorService.stop(app, paused = true)
         }
         refresh()
     }
@@ -392,7 +399,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (ProTemplate.isEnabled(proStore.load(), "processor.retention")) {
                     val now = System.currentTimeMillis()
                     repo.cleanup(now, prefs.retentionDays)
-                    prefs.lastCleanupAt = System.currentTimeMillis()
+                    repo.recordCleanupAt(now)
+                    prefs.lastCleanupAt = now
                 }
             }
             refresh()
@@ -402,6 +410,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun addExclusion(pkg: String) {
         val p = pkg.trim()
         if (p.isEmpty()) return
+        mutationEpoch.incrementAndGet()
         // 内置项曾被取消则重新启用；其余加入自定义排除。
         prefs.addExclusion(p)
         synchronized(usageCacheLock) { usageCache.clear() }
@@ -419,6 +428,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun removeExclusion(pkg: String) {
         val p = pkg.trim()
         if (p.isEmpty()) return
+        mutationEpoch.incrementAndGet()
         // 内置项取消后记入 cancelledBuiltins，仍可在列表里看到并点击加回。
         prefs.removeExclusion(p)
         synchronized(usageCacheLock) { usageCache.clear() }
@@ -534,10 +544,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAllData() {
+        mutationEpoch.incrementAndGet()
+        // 先发重置信号拦截在途 tick/onDestroy 写入，再执行数据库清空。
+        CollectorState.requestReset()
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repo.clearAll() }
-            // 同步通知运行中的 CollectorService 丢弃未闭合段，避免清空后旧时段立即写回。
-            CollectorState.requestReset()
             synchronized(usageCacheLock) { usageCache.clear() }
             setMessage("已清空本机全部数据")
             refresh()
@@ -561,6 +572,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 修改某个 App 的标签；只更新标签映射，历史统计按当前映射实时汇总。 */
     fun setAppTag(pkg: String, tagId: String) {
+        mutationEpoch.incrementAndGet()
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { repo.setAppTag(pkg, tagId) }
             if (result.isFailure) {
@@ -636,12 +648,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setProMode(enabled: Boolean) {
+        mutationEpoch.incrementAndGet()
         prefs.proMode = enabled
         refresh()
     }
 
     /** v0.3.0 REQ-009：配置页保存后调用，立即把模块开关同步到首页/设置页。 */
     fun onProConfigChanged() {
+        mutationEpoch.incrementAndGet()
         _state.update { it.copy(proSettings = proStore.load()) }
         refresh()
     }

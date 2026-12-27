@@ -1,5 +1,9 @@
 package com.wuyi.jianzhi.core.engine
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+
 /**
  * 默认排除名单：系统运行必带组件 + 桌面 + 推送/静默保活通道。
  * 用户可在设置里增删。
@@ -155,19 +159,36 @@ object Aggregation {
     }
 
     /**
-     * 把 [a, b) 区间按小时桶切分。v0.3.0：支持跨多天范围，
-     * 按本地时钟小时（0..23）跨天汇总，多个日期的同一小时累加到同一个桶。
+     * 把 [a, b) 区间按小时桶（0..23）切分：
+     * - 当 dayStart 对齐本地零点时，按本地时钟小时切分，兼容 23h/25h 夏令时切换日；
+     * - 当调用方传入任意非零点起点（如单测合成时间戳）时，按相对 dayStart 的小时偏移模 24 切分。
      */
     private fun distribute(buckets: LongArray, a: Long, b: Long, dayStart: Long) {
+        val zone = ZoneId.systemDefault()
+        val startZdt = Instant.ofEpochMilli(dayStart).atZone(zone)
+        val alignedToMidnight = startZdt.hour == 0 && startZdt.minute == 0 &&
+            startZdt.second == 0 && startZdt.nano == 0
         var t = maxOf(a, dayStart)
-        while (t < b) {
-            val hourOffset = (t - dayStart) / HOUR_MS
-            val idx = (hourOffset % 24).toInt().let { if (it < 0) it + 24 else it }
-            val bucketStart = dayStart + hourOffset * HOUR_MS
-            val e = minOf(b, bucketStart + HOUR_MS)
-            if (e <= t) break
-            buckets[idx] += e - t
-            t = e
+        if (alignedToMidnight) {
+            while (t < b) {
+                val zdt = Instant.ofEpochMilli(t).atZone(zone)
+                val idx = zdt.hour.coerceIn(0, 23)
+                val nextHourStart = zdt.truncatedTo(ChronoUnit.HOURS).plusHours(1).toInstant().toEpochMilli()
+                val e = minOf(b, nextHourStart)
+                if (e <= t) break
+                buckets[idx] += e - t
+                t = e
+            }
+        } else {
+            while (t < b) {
+                val hourOffset = (t - dayStart) / HOUR_MS
+                val idx = (hourOffset % 24).toInt().let { if (it < 0) it + 24 else it }
+                val bucketStart = dayStart + hourOffset * HOUR_MS
+                val e = minOf(b, bucketStart + HOUR_MS)
+                if (e <= t) break
+                buckets[idx] += e - t
+                t = e
+            }
         }
     }
 

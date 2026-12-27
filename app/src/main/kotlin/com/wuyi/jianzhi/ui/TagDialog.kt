@@ -106,7 +106,6 @@ fun TagDialog(
                 Column(
                     Modifier
                         .heightIn(max = 640.dp)
-                        .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -208,8 +207,9 @@ fun TagDialog(
                             )
                             Spacer(Modifier.height(2.dp))
                             val maxMs = remember(current.apps) { current.apps.maxOfOrNull { it.totalMs }?.coerceAtLeast(1L) ?: 1L }
+                            // 去除外层 verticalScroll，仅保留单一 LazyColumn，消除嵌套滚动手势冲突。
                             LazyColumn(
-                                modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
                             ) {
                                 items(current.apps, key = { it.pkg }) { app ->
                                     AppUsageRow(
