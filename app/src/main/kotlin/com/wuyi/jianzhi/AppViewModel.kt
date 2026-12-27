@@ -206,14 +206,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val aggregationOn = ProTemplate.isEnabled(settings, "processor.aggregation")
             val retentionOn = ProTemplate.isEnabled(settings, "processor.retention")
 
-            // 方案 §4：升级后立即按 30 天清理明细（不等 6 小时任务）。
-            // 每个进程只在首次刷新时执行一次；同步写入 collector_meta.last_cleanup_at 避免服务重复清理。
+            // 方案 §4：升级后或距上次清理超过 6 小时时按 30 天清理明细；避免每次冷启无谓重写 SQLite。
             if (retentionOn && startupCleanupDone.compareAndSet(false, true)) {
                 val ok = runCatching {
                     val now = System.currentTimeMillis()
-                    repo.cleanup(now, prefs.retentionDays)
-                    repo.recordCleanupAt(now)
-                    prefs.lastCleanupAt = now
+                    val lastAt = repo.readCollectorMeta().lastCleanupAt
+                    if (lastAt <= 0L || now - lastAt > STARTUP_CLEANUP_INTERVAL_MS) {
+                        repo.cleanup(now, prefs.retentionDays)
+                        repo.recordCleanupAt(now)
+                        prefs.lastCleanupAt = now
+                    }
                 }.isSuccess
                 if (!ok) startupCleanupDone.set(false)
             }
@@ -703,5 +705,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val KEY_PICKER_NOTICE_SEEN = "exclusion_picker_notice_seen"
+        const val STARTUP_CLEANUP_INTERVAL_MS = 6 * 3_600_000L
     }
 }

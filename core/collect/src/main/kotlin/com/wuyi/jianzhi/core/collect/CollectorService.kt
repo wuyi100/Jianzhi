@@ -1,5 +1,6 @@
 package com.wuyi.jianzhi.core.collect
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -17,6 +19,7 @@ import com.wuyi.jianzhi.core.data.JianzhiRepository
 import com.wuyi.jianzhi.core.data.ProRuntimeConfig
 import com.wuyi.jianzhi.core.engine.AudioMachine
 import com.wuyi.jianzhi.core.engine.AudioState
+import com.wuyi.jianzhi.core.engine.EventType
 import com.wuyi.jianzhi.core.engine.RawEvent
 import com.wuyi.jianzhi.core.engine.Session
 import com.wuyi.jianzhi.core.engine.TimelineMachine
@@ -56,6 +59,7 @@ class CollectorService : Service() {
     private var lastPersistedMeta: CollectorMeta? = null
     private var lastResetEpoch = 0L
     private var repoResetEpoch = 0L
+    private var lastStateSyncAt = 0L
     /** 缓存 lastEventTs 同毫秒已见事件，避免 queryEvents 闭区间反复空开写事务，同时不漏同毫秒兄弟事件。 */
     private var trailingBoundaryEvents: Set<RawEvent> = emptySet()
     /** 缓存时钟回拨后被 CONFLICT_IGNORE 忽略的未来重复事件，避免每 2s 空开 SQLite 写事务。 */
@@ -144,6 +148,7 @@ class CollectorService : Service() {
             val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
             if (stopping) return
             for (e in events) temp.onEvent(e)
+            temp.syncSystemState(isScreenInteractive(), isKeyguardLocked(), now)
             temp.rebase(now)
             nextMachine = temp
             nextAudio = if (mediaActive()) AudioMachine() else AudioMachine()
@@ -171,6 +176,7 @@ class CollectorService : Service() {
                 val events = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
                 if (stopping) return
                 for (e in events) temp.onEvent(e)
+                temp.syncSystemState(isScreenInteractive(), isKeyguardLocked(), now)
                 temp.rebase(now)
                 nextMachine = temp
                 nextLastTs = if (events.isNotEmpty()) maxOf(now, events.maxOf { it.ts }) else now
@@ -207,6 +213,7 @@ class CollectorService : Service() {
                     nextTrailing = events.filter { it.ts == nextLastTs }.toSet()
                     lastPersistedMeta = saved
                 } else {
+                    nextMachine.syncSystemState(isScreenInteractive(), isKeyguardLocked(), now)
                     nextMachine.rebase(now)
                     nextFresh = false
                     val saved = CollectorMeta(
@@ -313,6 +320,7 @@ class CollectorService : Service() {
             val rebuildEvents = usage.pollEvents(now - REBUILD_WINDOW_MS, now)
             if (stopping) return
             for (e in rebuildEvents) temp.onEvent(e)
+            temp.syncSystemState(isScreenInteractive(), isKeyguardLocked(), now)
             temp.rebase(now)
             val newCursor = if (rebuildEvents.isNotEmpty()) maxOf(now, rebuildEvents.maxOf { it.ts }) else now
             val metaAfterRebuild = CollectorMeta(
@@ -368,26 +376,47 @@ class CollectorService : Service() {
             workingAudio = AudioMachine(audio.state)
             curFreshFlag = freshStartFlag
         }
+        // 当状态机处于锁屏/息屏态且收到前台恢复事件，或每隔 10s 校一次真实电源/锁屏状态，
+        // 避免无密码锁屏或部分 ROM 未发 KEYGUARD_HIDDEN 导致永久停摆。
+        val needSystemStateSync = usageOn && !localMachine.state.unlocked && (
+            freshEvents.any { it.type == EventType.ACTIVITY_RESUMED } ||
+                now - lastStateSyncAt > SYSTEM_STATE_SYNC_INTERVAL_MS
+            )
+        val systemSyncClosed = if (needSystemStateSync) {
+            lastStateSyncAt = now
+            val liveInteractive = isScreenInteractive()
+            val liveLocked = isKeyguardLocked()
+            val syncWorking = TimelineMachine(localMachine.state)
+            val c = syncWorking.syncSystemState(liveInteractive, liveLocked, now)
+            if (syncWorking.state != localMachine.state) {
+                synchronized(stateLock) { machine = syncWorking }
+            }
+            c
+        } else {
+            emptyList()
+        }
+        val effectiveMachine = if (needSystemStateSync) synchronized(stateLock) { machine } else localMachine
         val audioClosed = if (mediaOn) {
-            val fg = if (localMachine.state.unlocked) localMachine.state.fgPkg else null
+            val fg = if (effectiveMachine.state.unlocked) effectiveMachine.state.fgPkg else null
             workingAudio.sample(playingPkg, fg, now)
         } else {
             workingAudio.flush(now)
         }
+        val allNonEventClosed = systemSyncClosed + audioClosed
         val nextAudioState = workingAudio.state.encode()
 
         if (stopping || CollectorState.currentResetEpoch != currentUiEpoch || repo.currentResetEpoch != curRepoEpoch) {
             return
         }
 
-        if (freshEvents.isNotEmpty() || audioClosed.isNotEmpty()) {
+        if (freshEvents.isNotEmpty() || allNonEventClosed.isNotEmpty()) {
             // 单事务提交新事件、闭合段、与 collector_meta，零重复且无 SP/SQLite 状态撕裂。
             val saved = repo.commitUsageBatch(
                 events = freshEvents,
-                machine = localMachine,
+                machine = effectiveMachine,
                 fallbackCursorTs = if (usageOn) curCursor else now,
                 audioState = nextAudioState,
-                audioClosed = audioClosed,
+                audioClosed = allNonEventClosed,
                 freshStart = curFreshFlag,
                 lastCleanupAt = curCleanupAt,
                 expectedResetEpoch = curRepoEpoch,
@@ -414,7 +443,7 @@ class CollectorService : Service() {
             CollectorState.updateOpen(updatedMachine.openSessions(now) + workingAudio.openSessions(now))
         } else {
             val candidate = CollectorMeta(
-                timelineState = localMachine.state.encode(),
+                timelineState = effectiveMachine.state.encode(),
                 audioState = nextAudioState,
                 lastEventTs = if (usageOn) curCursor else now,
                 freshStart = curFreshFlag,
@@ -432,7 +461,7 @@ class CollectorService : Service() {
             synchronized(stateLock) {
                 audio = workingAudio
             }
-            CollectorState.updateOpen(localMachine.openSessions(now) + workingAudio.openSessions(now))
+            CollectorState.updateOpen(effectiveMachine.openSessions(now) + workingAudio.openSessions(now))
         }
 
         // processor.retention 关闭时跳过按保留策略的清理；显式清空数据仍可用。
@@ -464,6 +493,14 @@ class CollectorService : Service() {
 
     private fun retentionActive(): Boolean =
         proConfig.isModuleEnabled("processor.retention")
+
+    private fun isScreenInteractive(): Boolean = runCatching {
+        (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: false
+    }.getOrDefault(false)
+
+    private fun isKeyguardLocked(): Boolean = runCatching {
+        (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked ?: true
+    }.getOrDefault(true)
 
     override fun onDestroy() {
         stopping = true
@@ -571,6 +608,7 @@ class CollectorService : Service() {
         private const val TICK_MS = 2_000L
         private const val REBUILD_WINDOW_MS = 24 * 3_600_000L
         private const val CLEANUP_INTERVAL_MS = 6 * 3_600_000L
+        private const val SYSTEM_STATE_SYNC_INTERVAL_MS = 10_000L
         const val ACTION_STOP = "com.wuyi.jianzhi.action.STOP_COLLECT"
         const val EXTRA_PAUSED = "paused"
 

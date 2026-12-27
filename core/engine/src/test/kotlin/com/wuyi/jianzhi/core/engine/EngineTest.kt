@@ -299,6 +299,23 @@ class EngineTest {
     }
 
     @Test
+    fun `syncSystemState recovers unlocked foreground when keyguard hidden event is absent`() {
+        val m = TimelineMachine()
+        m.onEvent(RawEvent(t0, EventType.ACTIVITY_RESUMED, "com.wuyi.jianzhi"))
+        // 无前置 KEYGUARD_HIDDEN 时默认 locked=true，不误计
+        assertTrue(m.openSessions(t0 + 5_000).isEmpty())
+        // 用真实系统状态校准为亮屏解锁
+        val closed1 = m.syncSystemState(interactive = true, locked = false, ts = t0 + 5_000)
+        assertTrue(closed1.isEmpty())
+        assertEquals(2, m.openSessions(t0 + 15_000).size)
+        // 若系统报告仍锁屏（即使亮屏），应闭合进行中时段并停止计时
+        val closed2 = m.syncSystemState(interactive = true, locked = true, ts = t0 + 15_000)
+        assertEquals(2, closed2.size)
+        assertEquals(10_000L, closed2.first { it.kind == SessionKind.FOREGROUND }.durationMs)
+        assertTrue(m.openSessions(t0 + 25_000).isEmpty())
+    }
+
+    @Test
     fun `cleanup only deletes detail tables and keeps session_agg and system_numbers`() {
         // core:data 是 Android 库，cleanup 依赖 SQLite，无法在纯 JVM 的 engine 模块直接执行；
         // 这里对仓储源码做回归守卫：cleanup 只删除 raw_events / sessions 明细，

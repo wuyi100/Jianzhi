@@ -211,6 +211,40 @@ class TimelineMachine(initial: TimelineState = TimelineState()) {
         )
     }
 
+    /**
+     * 用系统真实电源/锁屏状态（PowerManager.isInteractive / KeyguardManager.isKeyguardLocked）校准状态机。
+     * 解决首次安装、开机即解锁、或无密码锁屏/部分 ROM 缺失 KEYGUARD_HIDDEN 事件时长期卡死在 locked=true 导致 0 计时的缺陷。
+     */
+    fun syncSystemState(interactive: Boolean, locked: Boolean, ts: Long): List<Session> {
+        val out = mutableListOf<Session>()
+        var st = state
+        val wasUnlocked = st.unlocked
+        val nowUnlocked = interactive && !locked
+        if (wasUnlocked && !nowUnlocked) {
+            st.screenSince?.let { if (ts > it) out += Session(SessionKind.SCREEN, null, it, ts) }
+            val pkg = st.fgPkg
+            val since = st.fgSince
+            if (pkg != null && since != null && ts > since) {
+                out += Session(SessionKind.FOREGROUND, pkg, since, ts)
+            }
+            st = st.copy(
+                interactive = interactive,
+                locked = locked,
+                screenSince = null,
+                fgSince = null,
+            )
+        } else {
+            st = st.copy(
+                interactive = interactive,
+                locked = locked,
+                screenSince = if (nowUnlocked) (st.screenSince ?: ts) else null,
+                fgSince = if (nowUnlocked && st.fgPkg != null) (st.fgSince ?: ts) else null,
+            )
+        }
+        state = st
+        return out
+    }
+
     /** 所有当前打开的时段在 now 处闭合并返回；reset=true 时清空状态。 */
     fun flush(now: Long, reset: Boolean = false): List<Session> {
         val out = openSessions(now)
